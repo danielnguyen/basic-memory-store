@@ -2376,3 +2376,48 @@ def test_retrieval_record_policy_metadata_rejects_falsey_non_list_shapes_exactly
     assert omitted.entity_ids == []
     assert omitted.relationship_ids == []
     assert omitted.relationship_scopes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role,value,expected", [
+    ("assistant", '{"version":1,"records":[]}', '{"version":1,"records":[]}'),
+    ("assistant", "x" * 12000, "x" * 12000),
+    ("assistant", "x" * 12001, None),
+    ("assistant", None, None),
+    ("assistant", {}, None),
+    ("assistant", "", None),
+    ("user", '{"version":1}', None),
+    ("system", '{"version":1}', None),
+], ids=["json", "limit", "oversize", "null", "object", "empty", "user", "system"])
+async def test_tool_evidence_projection_is_bounded_recent_and_policy_filtered(
+    monkeypatch, role, value, expected,
+):
+    semantic_id = str(uuid.uuid4())
+    pg = FakePG(message_metadata={semantic_id: {"tool_evidence": value}})
+    original = pg.get_recent_message_items
+
+    async def recent(**kwargs):
+        rows = await original(**kwargs)
+        rows[0].update(role=role, metadata={"tool_evidence": value, "private_extra": "NO_EXPORT"})
+        return rows
+
+    monkeypatch.setattr(pg, "get_recent_message_items", recent)
+    monkeypatch.setattr(main_module, "pg", pg)
+    monkeypatch.setattr(main_module, "qdrant", FakeQdrant(message_ids=[semantic_id]))
+    monkeypatch.setattr(main_module, "settings", types.SimpleNamespace(
+        memory_api_key="testkey", require_request_id=True,
+        enforce_request_id_header_body_match=True, retrieval_k=8,
+    ))
+    response = await _post_retrieve_bundle(
+        conversation_id=str(uuid.uuid4()), request_id="tool-evidence-test",
+        body={"request_id": "tool-evidence-test", "owner_id": "owner", "query": "details?",
+              "include_artifacts": False},
+    )
+    assert response.status_code == 200, response.text
+    bundle = response.json()["bundle"]
+    assert bundle["recent"][0]["tool_evidence"] == expected
+    assert all(row["tool_evidence"] is None for row in bundle["semantic"])
+    assert "NO_EXPORT" not in response.text
+    assert bundle["observed_metadata"]["has_code_like_content"] is False
+    if expected:
+        assert bundle["observed_metadata"]["estimated_chars"] >= len(expected)

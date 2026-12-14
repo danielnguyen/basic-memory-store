@@ -213,6 +213,14 @@ def _speaker_profile_ref(message: dict[str, Any]) -> str | None:
     return value
 
 
+def _tool_evidence(message: dict[str, Any]) -> str | None:
+    metadata = message.get("metadata")
+    if message.get("role") != "assistant" or not isinstance(metadata, dict):
+        return None
+    value = metadata.get("tool_evidence")
+    return value if isinstance(value, str) and 1 <= len(value) <= 12000 else None
+
+
 def _policy_metadata(raw_metadata: Any) -> RetrievalPolicyMetadata:
     metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
     domains: list[str] = []
@@ -1006,6 +1014,7 @@ async def build_retrieval_bundle(
             source_availability="not_applicable",
             qualification_reasons=["canonical_recent"],
             speaker_profile_ref=_speaker_profile_ref(s),
+            tool_evidence=_tool_evidence(s),
             policy_metadata=_policy_metadata(s.get("policy_metadata") or s.get("metadata")),
             **_freshness_metadata(memory_item=memory_items_by_ref.get(("message", s["message_id"])), source_kind="message"),
         )
@@ -1123,7 +1132,8 @@ async def build_retrieval_bundle(
         + [s.snippet for s in artifact_refs]
     )
     has_code_like_content = any(tok in all_content for tok in ("```", "def ", "class ", "import ", "{", "};"))
-    token_estimate_total = max(1, len(all_content) // 4) if all_content else None
+    estimated_chars = len(all_content) + sum(len(s.tool_evidence or "") for s in recent_items)
+    token_estimate_total = max(1, estimated_chars // 4) if estimated_chars else None
 
     return RetrievalBundle(
         recent=recent_items,
@@ -1134,7 +1144,7 @@ async def build_retrieval_bundle(
             mime_types=["text/plain"] if artifact_refs else [],
             has_artifacts=bool(artifact_refs),
             has_code_like_content=has_code_like_content,
-            estimated_chars=len(all_content),
+            estimated_chars=estimated_chars,
         ),
         retrieval_debug={
             **message_results["retrieval_debug"],
