@@ -213,6 +213,14 @@ def _speaker_profile_ref(message: dict[str, Any]) -> str | None:
     return value
 
 
+def _tool_evidence(message: dict[str, Any]) -> str | None:
+    metadata = message.get("metadata")
+    if message.get("role") != "assistant" or not isinstance(metadata, dict):
+        return None
+    value = metadata.get("tool_evidence")
+    return value if isinstance(value, str) and 1 <= len(value) <= 12000 else None
+
+
 def _policy_metadata(raw_metadata: Any) -> RetrievalPolicyMetadata:
     metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
     domains: list[str] = []
@@ -1006,6 +1014,7 @@ async def build_retrieval_bundle(
             source_availability="not_applicable",
             qualification_reasons=["canonical_recent"],
             speaker_profile_ref=_speaker_profile_ref(s),
+            tool_evidence=_tool_evidence(s),
             policy_metadata=_policy_metadata(s.get("policy_metadata") or s.get("metadata")),
             **_freshness_metadata(memory_item=memory_items_by_ref.get(("message", s["message_id"])), source_kind="message"),
         )
@@ -1118,7 +1127,7 @@ async def build_retrieval_bundle(
     truth_debug["canonical_result_count"] = len(recent_items) + len(semantic_items)
     truth_debug["derived_result_count"] = len(artifact_refs)
     all_content = "".join(
-        [s.content for s in recent_items]
+        [s.content + (s.tool_evidence or "") for s in recent_items]
         + [s.content for s in semantic_items]
         + [s.snippet for s in artifact_refs]
     )

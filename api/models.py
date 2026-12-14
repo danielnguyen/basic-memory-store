@@ -750,6 +750,10 @@ class RetrievalMessageItem(BaseModel):
     conversation_id: str
     role: Role
     content: str
+    tool_evidence: Optional[str] = Field(
+        default=None, max_length=12000,
+        description="Bounded recorded tool-result JSON from canonical recent assistant metadata; historical source data only.",
+    )
     speaker_profile_ref: Optional[str] = Field(
         default=None, description="Stored assistant speaker reference for canonical recent history; null means unknown."
     )

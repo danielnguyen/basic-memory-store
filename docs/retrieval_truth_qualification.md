@@ -37,3 +37,21 @@ Confidence, correction links, and supersession links remain in their existing ad
 ## Conservative Behavior
 
 Malformed, missing-source, cross-owner, and source-lookup-unavailable derived augmentation is omitted from `artifact_refs` with bounded diagnostics. Canonical recent evidence remains available when vector search, artifact retrieval, or derivative source traversal fails.
+
+## Recent tool evidence
+
+Canonical recent assistant messages may include `tool_evidence`, a bounded JSON
+string retained in the existing message metadata by the orchestrator. Retrieval
+projects only this optional field (at most 12,000 characters), not arbitrary
+metadata. User/system messages and semantic search results do not expose it.
+Existing conversation authorization and message policy filters apply unchanged;
+the field contributes to observed content size and token estimates. It is
+historical source data, not new verification or an authority/permission grant.
+No schema migration, new endpoint or storage service is required. Old messages
+return null. Consumers must validate the JSON envelope and preserve errors,
+truncation and source uncertainty. CO's matching change supplies that behavior.
+
+`PYTHONPATH=api python -m pytest api/tests/test_retrieve_bundle_mvp.py` covers the
+optional projection, limits, role separation, semantic exclusion and existing
+retrieval policy boundaries. Full BMS API and applicable composed checks remain
+required before rollout.
