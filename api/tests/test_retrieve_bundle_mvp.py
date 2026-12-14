@@ -2410,7 +2410,8 @@ async def test_tool_evidence_projection_is_bounded_recent_and_policy_filtered(
     ))
     response = await _post_retrieve_bundle(
         conversation_id=str(uuid.uuid4()), request_id="tool-evidence-test",
-        body={"request_id": "tool-evidence-test", "owner_id": "owner", "query": "details?"},
+        body={"request_id": "tool-evidence-test", "owner_id": "owner", "query": "details?",
+              "include_artifacts": False},
     )
     assert response.status_code == 200, response.text
     bundle = response.json()["bundle"]
