@@ -1127,12 +1127,13 @@ async def build_retrieval_bundle(
     truth_debug["canonical_result_count"] = len(recent_items) + len(semantic_items)
     truth_debug["derived_result_count"] = len(artifact_refs)
     all_content = "".join(
-        [s.content + (s.tool_evidence or "") for s in recent_items]
+        [s.content for s in recent_items]
         + [s.content for s in semantic_items]
         + [s.snippet for s in artifact_refs]
     )
     has_code_like_content = any(tok in all_content for tok in ("```", "def ", "class ", "import ", "{", "};"))
-    token_estimate_total = max(1, len(all_content) // 4) if all_content else None
+    estimated_chars = len(all_content) + sum(len(s.tool_evidence or "") for s in recent_items)
+    token_estimate_total = max(1, estimated_chars // 4) if estimated_chars else None
 
     return RetrievalBundle(
         recent=recent_items,
@@ -1143,7 +1144,7 @@ async def build_retrieval_bundle(
             mime_types=["text/plain"] if artifact_refs else [],
             has_artifacts=bool(artifact_refs),
             has_code_like_content=has_code_like_content,
-            estimated_chars=len(all_content),
+            estimated_chars=estimated_chars,
         ),
         retrieval_debug={
             **message_results["retrieval_debug"],

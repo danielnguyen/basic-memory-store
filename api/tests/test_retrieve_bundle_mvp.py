@@ -2417,5 +2417,6 @@ async def test_tool_evidence_projection_is_bounded_recent_and_policy_filtered(
     assert bundle["recent"][0]["tool_evidence"] == expected
     assert all(row["tool_evidence"] is None for row in bundle["semantic"])
     assert "NO_EXPORT" not in response.text
+    assert bundle["observed_metadata"]["has_code_like_content"] is False
     if expected:
         assert bundle["observed_metadata"]["estimated_chars"] >= len(expected)
