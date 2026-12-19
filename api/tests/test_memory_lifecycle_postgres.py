@@ -455,12 +455,13 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
     monkeypatch.setattr(main_module, "settings", _settings())
     monkeypatch.setattr(main_module, "qdrant", FakeQdrant())
     monkeypatch.setattr(main_module, "pg", PostgresStore(postgres_database))
-    strong, weak, foreign = uuid4(), uuid4(), uuid4()
+    strong, weak, foreign, schedule = uuid4(), uuid4(), uuid4(), uuid4()
     now = datetime.now(timezone.utc)
     fixtures = [
         (strong, "owner-a", "The synthetic silver lighthouse marks the harbor.", "active", "promoted", None, None),
         (weak, "owner-a", "A lighthouse marks a distant coast.", "active", "promoted", now + timedelta(days=1), None),
         (foreign, "owner-b", "Private silver lighthouse secret.", "active", "promoted", None, None),
+        (schedule, "owner-a", "The fictional otter club meets on Tuesday afternoons.", "active", "promoted", None, None),
     ]
     for status in DURABLE_MEMORY_STATUSES:
         if status != "active":
@@ -495,6 +496,9 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
                       '"silver lighthouse" | !missing', "silver lighthouses"):
             response = search(query)
             assert response.status_code == 200, response.text
+            post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
+                               json={"owner_id": "owner-a", "query": query})
+            assert post.status_code == 200 and post.json() == response.json()
             memories = response.json()["memories"]
             assert [m["memory_id"] for m in memories] == [str(strong), str(weak)]
             assert all(m["owner_id"] == "owner-a" and m["freshness_state"] == "active" for m in memories)
@@ -502,9 +506,19 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
             assert "SECRET" not in response.text and "Private" not in response.text
             assert memories[0]["source_refs"] == [{"ref_type": "message", "ref_id": "synthetic-source", "support_kind": "direct"}]
             assert "explanation" not in memories[0] and "events" not in response.json()
+        for query in ("When does the otter club meet?", "fictional otter Tuesday afternoons"):
+            post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
+                               json={"owner_id": "owner-a", "query": query})
+            assert post.json() == search(query).json()
+            assert [m["memory_id"] for m in post.json()["memories"]] == [str(schedule)]
         assert len(search("silver lighthouse", limit=1).json()["memories"]) == 1
         assert search("silver lighthouse", owner_id="owner-b").json()["memories"][0]["memory_id"] == str(foreign)
         assert search("silver lighthouse", owner_id="missing").json() == {"memories": []}
+        for owner, query in (("missing", "silver lighthouse"), ("owner-a", "unicorn nebula"),
+                             ("owner-b", "silver lighthouse")):
+            post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
+                               json={"owner_id": owner, "query": query})
+            assert post.json() == search(query, owner_id=owner).json()
         for query in ("unicorn nebula", "'; DROP TABLE memory_items; --", "' OR 1=1; --"):
             assert search(query).json() == {"memories": []}
         for query in ("", "   ", "the and or", "!!!", "x" * 501):

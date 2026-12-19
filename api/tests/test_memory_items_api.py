@@ -492,6 +492,50 @@ def test_search_validation_auth_empty_and_read_only(monkeypatch):
         assert response.status_code == 200
         assert response.json() == {"memories": []}
         assert calls[-1]["query"] == query
-    for method in ("post", "put", "patch", "delete"):
+    for method in ("put", "patch", "delete"):
         assert getattr(client, method)(path, headers=headers).status_code == 405
     client.close()
+
+
+def test_private_search_post_validation_and_parity(monkeypatch, caplog):
+    calls = []
+
+    async def search(**kwargs):
+        calls.append(kwargs)
+        if not kwargs["query"].strip() or kwargs["query"] == "the and":
+            raise ValueError("private input")
+        return []
+
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "pg", types.SimpleNamespace(search_memory_items=search))
+    path = "/v1/internal/memory/search"
+    headers = {"X-API-Key": "testkey"}
+    valid = {"owner_id": "owner", "query": "private schedule"}
+    client = TestClient(main_module.app)
+    try:
+        assert client.post(path, json=valid).status_code == 401
+        assert client.post(path, json=valid, headers={"X-API-Key": "wrong"}).status_code == 401
+        assert not calls
+        get = client.get(path, params=valid, headers=headers)
+        post = client.post(path, json=valid, headers=headers)
+        assert post.status_code == 200 and post.json() == get.json() == {"memories": []}
+        assert calls[-1] == calls[-2] == {**valid, "limit": 5}
+        invalid = [
+            {**valid, "query": ""}, {**valid, "query": "x" * 501},
+            {**valid, "owner_id": ""}, {**valid, "owner_id": "x" * 161},
+            {**valid, "limit": 0}, {**valid, "limit": 11}, {**valid, "limit": "1.5"},
+            {**valid, "unknown_private_field": "private sentinel"},
+            {**valid, "query": "   "}, {**valid, "query": "the and"},
+        ]
+        for payload in invalid:
+            response = client.post(path, json=payload, headers=headers)
+            assert response.status_code == 422
+            assert "private sentinel" not in response.text and "testkey" not in response.text
+        for content in (b'{"query":"private sentinel"', b'x' * 4097):
+            response = client.post(path, content=content, headers=headers)
+            assert response.status_code == 422
+            assert "private sentinel" not in response.text and "testkey" not in response.text
+        assert client.post(path, params=valid, headers=headers).status_code == 422
+        assert "private schedule" not in caplog.text and "testkey" not in caplog.text
+    finally:
+        client.close()

@@ -798,6 +798,12 @@ requires the existing `X-API-Key`. The service key remains powerful: the caller 
 one durable owner, and the query never searches another owner's records. The private
 MCP adapter binds that owner from server configuration instead of accepting it from ChatGPT.
 
+For private chat text, use `POST /v1/internal/memory/search` with `X-API-Key`
+and a JSON body such as `{"owner_id":"owner-123","query":"silver lighthouse","limit":5}`.
+The body is limited to 4096 bytes and unknown fields are rejected. The POST uses
+the same search and response as GET; it does not fall back to URL parameters.
+Avoid logging request bodies or credentials at proxies and clients.
+
 `query` is plain text, 1–500 characters, with at least one English search term after
 PostgreSQL removes stop words. `limit` defaults to 5 and must be 1–10. Invalid input,
 including blank, punctuation-only and stop-word-only queries, returns 422. Questions
