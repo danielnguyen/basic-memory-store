@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     # --- Auth ---
     memory_api_key: str = Field(..., alias="MEMORY_API_KEY", description="API key required in x-api-key header")
 
+    memory_bridge_key: str = Field(default="", alias="BMS_MEMORY_BRIDGE_KEY", repr=False)
+    memory_bridge_owner_id: str = Field(default="", alias="BMS_MEMORY_BRIDGE_OWNER_ID")
+
     # --- Optional CCP paging transport (receiver owns delivery receipts) ---
     proactive_ntfy_enabled: bool = Field(default=False, alias="PROACTIVE_NTFY_ENABLED")
     proactive_ntfy_base_url: str = Field(default="", alias="PROACTIVE_NTFY_BASE_URL")

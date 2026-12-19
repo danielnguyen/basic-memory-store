@@ -498,7 +498,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
             assert response.status_code == 200, response.text
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": "owner-a", "query": query})
-            assert post.status_code == 503
+            assert post.status_code == 200 and post.json() == {"memories": []}
             memories = response.json()["memories"]
             assert [m["memory_id"] for m in memories] == [str(strong), str(weak)]
             assert all(m["owner_id"] == "owner-a" and m["freshness_state"] == "active" for m in memories)
@@ -509,7 +509,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
         for query in ("When does the otter club meet?", "fictional otter Tuesday afternoons"):
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": "owner-a", "query": query})
-            assert post.status_code == 503
+            assert post.status_code == 200 and post.json() == {"memories": []}
             assert [m["memory_id"] for m in search(query).json()["memories"]] == [str(schedule)]
         assert len(search("silver lighthouse", limit=1).json()["memories"]) == 1
         assert search("silver lighthouse", owner_id="owner-b").json()["memories"][0]["memory_id"] == str(foreign)
@@ -518,7 +518,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
                              ("owner-b", "silver lighthouse")):
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": owner, "query": query})
-            assert post.status_code == 503
+            assert post.status_code == 200 and post.json() == {"memories": []}
         for query in ("unicorn nebula", "'; DROP TABLE memory_items; --", "' OR 1=1; --"):
             assert search(query).json() == {"memories": []}
         for query in ("", "   ", "the and or", "!!!", "x" * 501):
@@ -549,6 +549,44 @@ def test_github_promotion_has_no_trusted_search_policy(monkeypatch, postgres_dat
         get = client.get("/v1/internal/memory/search", headers=headers, params=params)
         assert [m["memory_id"] for m in get.json()["memories"]] == [promoted.json()["memory"]["memory_id"]]
         post = client.post("/v1/internal/memory/search", headers=headers, json=params)
-        assert post.status_code == 503
+        assert post.status_code == 200 and post.json() == {"memories": []}
         assert client.post("/v1/internal/memory/search", headers=headers,
-                           json={**params, "owner_id": "owner-b"}).status_code == 503
+                           json={**params, "owner_id": "owner-b"}).json() == {"memories": []}
+
+
+def test_verified_bridge_policy_switch_and_replay(monkeypatch, postgres_database):
+    monkeypatch.setattr(main_module, "settings", types.SimpleNamespace(
+        memory_api_key="testkey", memory_bridge_key="b" * 48, memory_bridge_owner_id="owner-a",
+        require_request_id=True, enforce_request_id_header_body_match=True))
+    monkeypatch.setattr(main_module, "qdrant", FakeQdrant())
+    store = PostgresStore(postgres_database)
+    monkeypatch.setattr(main_module, "pg", store)
+    headers = {"X-API-Key": "testkey", "X-Request-ID": "githubmemory-123", "X-BMS-Memory-Bridge-Key": "b" * 48}
+    read_headers = {"X-API-Key": "testkey"}
+    payload = {"request_id": "githubmemory-123", "owner_id": "owner-a", "memory_type": "core",
+               "summary": "Polish the astrolabe every Thursday",
+               "source_refs": [{"ref_type": "github_issue", "ref_id": "danielnguyen/test-repo#7", "support_kind": "explicit_user_request"}],
+               "explanation": {"source": "github_memory_ingest", "explicit_user_request": True}, "reinforce": False}
+    with TestClient(main_module.app) as client:
+        _promote(client, request_id="legacy", owner_id="owner-a", ref_id="legacy-only")
+        promoted = client.post("/v1/internal/memory/promote", headers=headers, json=payload)
+        assert promoted.status_code == 200, promoted.text
+        mid = promoted.json()["memory"]["memory_id"]
+        params = {"owner_id": "owner-a", "query": "astrolabe Thursday"}
+        post = client.post("/v1/internal/memory/search", headers=read_headers, json=params)
+        assert post.status_code == 200
+        assert [item["memory_id"] for item in post.json()["memories"]] == [mid]
+        assert post.json()["memories"][0]["policy_metadata"] == {"state": "unclassified"}
+        get = client.get("/v1/internal/memory/search", headers=read_headers, params=params).json()["memories"]
+        assert [{k: v for k, v in item.items() if k != "policy_metadata"}
+                for item in post.json()["memories"]] == get
+        assert client.post("/v1/internal/memory/search", headers=read_headers, json={"owner_id": "owner-a", "query": "legacy-only"}).json() == {"memories": []}
+        assert client.post("/v1/internal/memory/search", headers=read_headers, json={**params, "owner_id": "owner-b"}).json() == {"memories": []}
+        with psycopg.connect(postgres_database) as conn:
+            row = conn.execute("SELECT item_updated_at FROM memory_bridge_admissions WHERE memory_id = %s", (mid,)).fetchone()
+        from functools import partial
+        assert client.portal.call(partial(store.restrict_bridge_memory, memory_id=mid, owner_id="owner-a", item_updated_at=row[0]))
+        assert client.post("/v1/internal/memory/search", headers=read_headers, json=params).json() == {"memories": []}
+        assert client.post("/v1/internal/memory/promote", headers=headers, json=payload).status_code == 200
+        assert client.post("/v1/internal/memory/search", headers=read_headers, json=params).json() == {"memories": []}
+        assert client.get("/v1/internal/memory/search", headers=read_headers, params=params).json()["memories"][0]["summary"] == payload["summary"]

@@ -1,4 +1,5 @@
 import os
+import json
 import types
 import uuid
 
@@ -519,14 +520,15 @@ def test_private_search_post_validation_and_parity(monkeypatch, caplog):
         get = client.get(path, params=valid, headers=headers)
         post = client.post(path, json=valid, headers=headers)
         assert get.json() == {"memories": []}
-        assert post.status_code == 503
-        assert calls == [{**valid, "limit": 5}]
+        assert post.status_code == 200 and post.json() == {"memories": []}
+        assert calls == [{**valid, "limit": 5}, {**valid, "limit": 5, "verified_only": True}]
         invalid = [
             {**valid, "query": ""}, {**valid, "query": "x" * 501},
             {**valid, "owner_id": ""}, {**valid, "owner_id": "x" * 161},
             {**valid, "limit": 0}, {**valid, "limit": 11}, {**valid, "limit": "1.5"},
             {**valid, "limit": True}, {**valid, "limit": False},
             {**valid, "unknown_private_field": "private sentinel"},
+            {**valid, "query": "   "}, {**valid, "query": "the and"},
         ]
         for payload in invalid:
             response = client.post(path, json=payload, headers=headers)
@@ -536,9 +538,6 @@ def test_private_search_post_validation_and_parity(monkeypatch, caplog):
             response = client.post(path, content=content, headers=headers)
             assert response.status_code == 422
             assert "private sentinel" not in response.text and "testkey" not in response.text
-        for query in ("   ", "the and"):
-            assert client.post(path, json={**valid, "query": query}, headers=headers).status_code == 503
-        assert calls == [{**valid, "limit": 5}]
         assert client.post(path, params=valid, headers=headers).status_code == 422
         assert "private schedule" not in caplog.text and "testkey" not in caplog.text
     finally:
@@ -547,6 +546,8 @@ def test_private_search_post_validation_and_parity(monkeypatch, caplog):
 
 def test_private_search_omits_unverifiable_policy(monkeypatch):
     async def search(**kwargs):
+        if kwargs.get("verified_only"):
+            return []
         return [{"memory_id": str(uuid.uuid4()), "owner_id": kwargs["owner_id"],
                  "summary": "synthetic task", "memory_type": "task", "source_refs": [],
                  "status": "active", "promotion_state": "promoted", "freshness_state": "active",
@@ -561,7 +562,46 @@ def test_private_search_omits_unverifiable_policy(monkeypatch):
     try:
         assert len(client.get("/v1/internal/memory/search", params=params, headers=headers).json()["memories"]) == 1
         response = client.post("/v1/internal/memory/search", json=params, headers=headers)
-        assert response.status_code == 503
+        assert response.status_code == 200 and response.json() == {"memories": []}
         assert "synthetic task" not in response.text
+    finally:
+        client.close()
+
+
+def test_bridge_promotion_authentication(monkeypatch):
+    pg = FakePG()
+    config = _settings()
+    config.memory_bridge_key = "b" * 48
+    config.memory_bridge_owner_id = "owner"
+    monkeypatch.setattr(main_module, "settings", config)
+    monkeypatch.setattr(main_module, "pg", pg)
+    payload = {"request_id": "githubmemory-123", "owner_id": "owner", "memory_type": "core",
+               "summary": "Clean the telescope every Tuesday",
+               "source_refs": [{"ref_type": "github_issue", "ref_id": "danielnguyen/test-repo#7",
+                                "support_kind": "explicit_user_request"}],
+               "explanation": {"source": "github_memory_ingest", "explicit_user_request": True}, "reinforce": False}
+    headers = {"X-API-Key": "testkey", "X-Request-ID": payload["request_id"]}
+    client = TestClient(main_module.app)
+    try:
+        ordinary = client.post("/v1/internal/memory/promote", headers=headers, json=payload)
+        assert ordinary.status_code == 200 and "verified_bridge" not in pg.promote_calls[-1]
+        denied = client.post("/v1/internal/memory/promote", headers={**headers, "X-BMS-Memory-Bridge-Key": "bad"}, json=payload)
+        assert denied.status_code == 403 and "bad" not in denied.text
+        accepted = client.post("/v1/internal/memory/promote", headers={**headers, "X-BMS-Memory-Bridge-Key": config.memory_bridge_key}, json=payload)
+        assert accepted.status_code == 200 and pg.promote_calls[-1]["verified_bridge"] is True
+        too_long = client.post("/v1/internal/memory/promote", headers={**headers, "X-BMS-Memory-Bridge-Key": config.memory_bridge_key}, json={**payload, "summary": "private-sentinel" * 400})
+        assert too_long.status_code == 422 and "private-sentinel" not in too_long.text
+        duplicate = client.post("/v1/internal/memory/promote", headers=list(headers.items()) + [("X-BMS-Memory-Bridge-Key", config.memory_bridge_key), ("X-BMS-Memory-Bridge-Key", config.memory_bridge_key)], json=payload)
+        assert duplicate.status_code == 403
+        duplicate_json = client.post("/v1/internal/memory/promote", headers={**headers, "X-BMS-Memory-Bridge-Key": config.memory_bridge_key, "Content-Type": "application/json"}, content=json.dumps(payload)[:-1] + ',"owner_id":"owner"}')
+        assert duplicate_json.status_code == 403
+        config.memory_bridge_key = "testkey"
+        reused = client.post("/v1/internal/memory/promote", headers={**headers, "X-BMS-Memory-Bridge-Key": "testkey"}, json=payload)
+        assert reused.status_code == 403
+        config.memory_bridge_key = "b" * 48
+        for invalid in ({**payload, "owner_id": "another"}, {**payload, "request_id": "bad"},
+                        {**payload, "source_refs": [{"ref_type": "github_issue", "ref_id": "wrong#1"}]}):
+            result = client.post("/v1/internal/memory/promote", headers={**headers, "X-BMS-Memory-Bridge-Key": config.memory_bridge_key}, json=invalid)
+            assert result.status_code in (400, 403)
     finally:
         client.close()

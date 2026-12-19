@@ -1287,6 +1287,18 @@ class MemorySearchItem(BaseModel):
     updated_at: datetime
 
 
+class MemorySearchPolicyState(BaseModel):
+    state: Literal["unclassified"]
+
+
+class PrivateMemorySearchItem(MemorySearchItem):
+    policy_metadata: MemorySearchPolicyState
+
+
+class PrivateMemorySearchResponse(BaseModel):
+    memories: List[PrivateMemorySearchItem] = Field(default_factory=list, max_length=10)
+
+
 class MemorySearchResponse(BaseModel):
     memories: List[MemorySearchItem] = Field(default_factory=list, max_length=10)
 

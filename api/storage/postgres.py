@@ -3546,6 +3546,53 @@ class PostgresStore:
             "created_at": str(row[5]),
         }
 
+    async def _record_bridge_admission(self, cur, memory_id: UUID, owner_id: str, request_id: str) -> None:
+        await cur.execute(
+            """INSERT INTO memory_bridge_requests (owner_id, request_id, memory_id, item_digest)
+               SELECT m.owner_id, %s, m.id,
+                      encode(digest(convert_to(to_jsonb(m)::text, 'UTF8'), 'sha256'), 'hex')
+               FROM memory_items m WHERE m.id = %s AND m.owner_id = %s
+               ON CONFLICT (owner_id, request_id) DO NOTHING""",
+            (request_id, memory_id, owner_id),
+        )
+        await cur.execute(
+            """SELECT 1 FROM memory_bridge_requests r JOIN memory_items m ON m.id = r.memory_id
+               WHERE r.owner_id = %s AND r.request_id = %s AND r.memory_id = %s
+                 AND r.item_digest = encode(digest(convert_to(to_jsonb(m)::text, 'UTF8'), 'sha256'), 'hex')""",
+            (owner_id, request_id, memory_id),
+        )
+        if await cur.fetchone() is None:
+            raise ValueError("Conflicting bridge request")
+        await cur.execute(
+            """INSERT INTO memory_bridge_admissions
+                   (memory_id, owner_id, request_id, item_updated_at, item_digest, restriction_state)
+               SELECT m.id, m.owner_id, %s, m.updated_at, encode(digest(convert_to(to_jsonb(m)::text, 'UTF8'), 'sha256'), 'hex'), 'unclassified'
+               FROM memory_items m WHERE m.id = %s AND m.owner_id = %s
+               ON CONFLICT (memory_id) DO UPDATE
+                  SET request_id = EXCLUDED.request_id, item_updated_at = EXCLUDED.item_updated_at,
+                      item_digest = EXCLUDED.item_digest
+                WHERE memory_bridge_admissions.owner_id = EXCLUDED.owner_id
+                  AND memory_bridge_admissions.restriction_state = 'unclassified'
+                  AND memory_bridge_admissions.request_id <> EXCLUDED.request_id""",
+            (request_id, memory_id, owner_id),
+        )
+
+    async def restrict_bridge_memory(self, *, memory_id: UUID, owner_id: str, item_updated_at: Any) -> bool:
+        """Tighten an exact admitted version; never remove a restriction here."""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """UPDATE memory_bridge_admissions a SET restriction_state = 'restricted'
+                       WHERE a.memory_id = %s AND a.owner_id = %s AND a.item_updated_at = %s
+                         AND a.restriction_state = 'unclassified'
+                         AND EXISTS (SELECT 1 FROM memory_items m WHERE m.id = a.memory_id
+                                     AND m.owner_id = %s AND m.updated_at = %s
+                                     AND encode(digest(convert_to(to_jsonb(m)::text, 'UTF8'), 'sha256'), 'hex') = a.item_digest)
+                       RETURNING a.memory_id""",
+                    (memory_id, owner_id, item_updated_at, owner_id, item_updated_at),
+                )
+                return await cur.fetchone() is not None
+
     async def promote_memory_item(
         self,
         *,
@@ -3564,6 +3611,7 @@ class PostgresStore:
         reinforce: bool,
         supersedes_memory_id: UUID | None,
         derivation_version: str = MEMORY_ITEM_DERIVATION_VERSION,
+        verified_bridge: bool = False,
     ) -> dict[str, Any]:
         select_cols = """
             id, owner_id, memory_type, summary, source_refs_json, source_ref_hash,
@@ -3671,6 +3719,8 @@ class PostgresStore:
                             """,
                             (new_id, owner_id, event_type, Json({"request_id": request_id})),
                         )
+                    if verified_bridge:
+                        await self._record_bridge_admission(cur, row[0], owner_id, request_id)
                     return {
                         "memory": self._memory_item_from_row(row),
                         "created": True,
@@ -3742,6 +3792,8 @@ class PostgresStore:
                             (memory_id, owner_id, Json({"request_id": request_id, "source": "promote"})),
                         )
                         events_appended.append("reinforced")
+                    if verified_bridge:
+                        await self._record_bridge_admission(cur, row[0], owner_id, request_id)
                     return {
                         "memory": self._memory_item_from_row(row),
                         "created": True,
@@ -3818,6 +3870,8 @@ class PostgresStore:
                     )
                     events_appended.append("reinforced")
 
+                if verified_bridge:
+                    await self._record_bridge_admission(cur, row[0], owner_id, request_id)
                 return {
                     "memory": self._memory_item_from_row(row),
                     "created": False,
@@ -4194,7 +4248,8 @@ class PostgresStore:
             "events_appended": ["state_changed"],
         }
 
-    async def search_memory_items(self, *, owner_id: str, query: str, limit: int = 5) -> list[dict[str, Any]]:
+    async def search_memory_items(self, *, owner_id: str, query: str, limit: int = 5,
+                                  verified_only: bool = False) -> list[dict[str, Any]]:
         if (not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > 160
                 or not isinstance(query, str) or not query.strip() or len(query) > 500
                 or type(limit) is not int or not 1 <= limit <= 10):
@@ -4217,8 +4272,16 @@ class PostgresStore:
                     search_query = (await cur.fetchone())[0]
                     if search_query is None:
                         raise ValueError("Search requires meaningful text")
+                    policy_clause = """AND EXISTS (
+                        SELECT 1 FROM memory_bridge_admissions admission
+                        WHERE admission.memory_id = memory_items.id
+                          AND admission.owner_id = memory_items.owner_id
+                          AND admission.item_updated_at = memory_items.updated_at
+                          AND admission.item_digest = encode(digest(convert_to(to_jsonb(memory_items)::text, 'UTF8'), 'sha256'), 'hex')
+                          AND admission.restriction_state = 'unclassified'
+                    )""" if verified_only else ""
                     await cur.execute(
-                        """
+                        f"""
                         SELECT id, owner_id, summary, memory_type, source_refs_json,
                                confidence, status, promotion_state, expires_at, updated_at
                         FROM memory_items
@@ -4226,6 +4289,7 @@ class PostgresStore:
                           AND promotion_state = 'promoted'
                           AND superseded_by_memory_id IS NULL
                           AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)
+                          {policy_clause}
                           AND to_tsvector('english', summary) @@ %s::tsquery
                         ORDER BY ts_rank(to_tsvector('english', summary), %s::tsquery) DESC,
                                  updated_at DESC, id ASC
