@@ -1252,6 +1252,21 @@ class MemoryItemResponse(BaseModel):
     updated_at: str
 
 
+class MemorySearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    owner_id: str = Field(..., min_length=1, max_length=160)
+    query: str = Field(..., min_length=1, max_length=500)
+    limit: int = Field(default=5, ge=1, le=10)
+
+    @field_validator("limit", mode="before")
+    @classmethod
+    def reject_boolean_limit(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("limit must be an integer")
+        return value
+
+
 class MemorySearchSourceRef(BaseModel):
     ref_type: str = Field(..., min_length=1, max_length=64)
     ref_id: str = Field(..., min_length=1, max_length=160)
@@ -1270,6 +1285,18 @@ class MemorySearchItem(BaseModel):
     freshness_state: Literal["active"]
     expires_at: Optional[datetime] = None
     updated_at: datetime
+
+
+class MemorySearchPolicyState(BaseModel):
+    state: Literal["unclassified"]
+
+
+class PrivateMemorySearchItem(MemorySearchItem):
+    policy_metadata: MemorySearchPolicyState
+
+
+class PrivateMemorySearchResponse(BaseModel):
+    memories: List[PrivateMemorySearchItem] = Field(default_factory=list, max_length=10)
 
 
 class MemorySearchResponse(BaseModel):

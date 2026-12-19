@@ -2126,6 +2126,8 @@ def test_presence_permission_baseline_and_managed_migration_are_identical():
     migration = (SOURCE_DB_DIR / "migrations/managed/"
                  "20261005120000_presence_surface_permissions.sql").read_text()
     baseline = (SOURCE_DB_DIR / "baseline.sql").read_text()
+    bridge = (SOURCE_DB_DIR / "migrations/managed/20261219120000_memory_bridge_admissions.sql").read_text()
+    baseline = baseline.removesuffix("\n" + bridge)
     assert baseline.endswith(migration)
     prior = baseline.removesuffix("\n" + migration)
     assert sha256(prior.encode()).hexdigest() == (
@@ -2140,7 +2142,8 @@ def test_presence_permission_prior_enrollment_upgrades_without_rewriting_data(
     baseline = (SOURCE_DB_DIR / "baseline.sql").read_text()
     migration = (SOURCE_DB_DIR / "migrations/managed/"
                  "20261005120000_presence_surface_permissions.sql").read_text()
-    prior = baseline.removesuffix("\n" + migration)
+    bridge = (SOURCE_DB_DIR / "migrations/managed/20261219120000_memory_bridge_admissions.sql").read_text()
+    prior = baseline.removesuffix("\n" + bridge).removesuffix("\n" + migration)
     execute_sql(pg_database, prior)
     with psycopg.connect(pg_database) as conn:
         schema_migrations.create_ledger_table(conn)
@@ -2168,3 +2171,11 @@ def test_presence_permission_prior_enrollment_upgrades_without_rewriting_data(
             conn, baseline_path=SOURCE_DB_DIR / "baseline.sql", target_schema="public",
         )
         assert errors == []
+
+
+def test_bridge_admission_baseline_and_migration_match():
+    migration = (SOURCE_DB_DIR / "migrations/managed/20261219120000_memory_bridge_admissions.sql").read_text()
+    baseline = (SOURCE_DB_DIR / "baseline.sql").read_text()
+    assert baseline.endswith(migration)
+    prior = baseline.removesuffix("\n" + migration)
+    assert sha256(prior.encode()).hexdigest() in schema_migrations.COMPATIBLE_BASELINE_CHECKSUMS

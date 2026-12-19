@@ -798,6 +798,27 @@ requires the existing `X-API-Key`. The service key remains powerful: the caller 
 one durable owner, and the query never searches another owner's records. The private
 MCP adapter binds that owner from server configuration instead of accepting it from ChatGPT.
 
+For private chat text, use `POST /v1/internal/memory/search` with `X-API-Key`
+and a JSON body such as `{"owner_id":"owner-123","query":"silver lighthouse","limit":5}`.
+The body is limited to 4096 bytes and unknown fields are rejected. POST returns only
+current records with bridge admission and a matching BMS-owned `unclassified` policy
+state. Each returned item adds `"policy_metadata":{"state":"unclassified"}`. Legacy,
+changed, superseded, expired and restricted records are withheld. An empty response
+means no eligible match, not proof that no memory exists. GET and MCP are unchanged.
+
+The bridge uses `BMS_MEMORY_BRIDGE_KEY` and `BMS_MEMORY_BRIDGE_OWNER_ID` on BMS;
+the owner provisions a distinct key and configures the same owner on the bridge.
+Only the verified GitHub promotion sends `X-BMS-Memory-Bridge-Key` together with the
+normal API key. The bridge key establishes origin, not access. BMS binds admission
+to the owner, request and stored version. Internal BMS code may tighten the exact
+version to `restricted` without changing the memory; replay cannot clear it.
+CO must independently verify the admitted owner, private surface and current policy
+before lookup and again before relevance or disclosure. Missing or malformed response
+metadata and legacy responses must be withheld. Policy-dependent contexts must not
+use an unclassified result. A matching bridge credential does not establish user
+context. Do not send the bridge key on search or other endpoints.
+Avoid logging request bodies or credentials at proxies and clients.
+
 `query` is plain text, 1–500 characters, with at least one English search term after
 PostgreSQL removes stop words. `limit` defaults to 5 and must be 1–10. Invalid input,
 including blank, punctuation-only and stop-word-only queries, returns 422. Questions

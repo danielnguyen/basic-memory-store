@@ -21,6 +21,7 @@ from psycopg.rows import dict_row
 
 BASELINE_VERSION = "schema_baseline_20260620"
 COMPATIBLE_BASELINE_CHECKSUMS = {
+    "a3fc61213c30b27fc5b4f33bfae9f3cf5491df634129cba5411a3eb1a6434d16",
     "f659b7ea21e38dc12fcd00be49a75e3f422ea45ceeceea3527570b1c4115cbc3",
     "fec5845fb58defef515f86b84ad7b893456c355ef3788f440530e2685c6995da",
     "f5bdb1b7e1fbcd163526a07658bacd4806a7bd143d70f78f18f6b281a3c90fae",
