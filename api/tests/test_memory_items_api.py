@@ -518,14 +518,15 @@ def test_private_search_post_validation_and_parity(monkeypatch, caplog):
         assert not calls
         get = client.get(path, params=valid, headers=headers)
         post = client.post(path, json=valid, headers=headers)
-        assert post.status_code == 200 and post.json() == get.json() == {"memories": []}
-        assert calls[-1] == calls[-2] == {**valid, "limit": 5}
+        assert get.json() == {"memories": []}
+        assert post.status_code == 503
+        assert calls == [{**valid, "limit": 5}]
         invalid = [
             {**valid, "query": ""}, {**valid, "query": "x" * 501},
             {**valid, "owner_id": ""}, {**valid, "owner_id": "x" * 161},
             {**valid, "limit": 0}, {**valid, "limit": 11}, {**valid, "limit": "1.5"},
+            {**valid, "limit": True}, {**valid, "limit": False},
             {**valid, "unknown_private_field": "private sentinel"},
-            {**valid, "query": "   "}, {**valid, "query": "the and"},
         ]
         for payload in invalid:
             response = client.post(path, json=payload, headers=headers)
@@ -535,6 +536,9 @@ def test_private_search_post_validation_and_parity(monkeypatch, caplog):
             response = client.post(path, content=content, headers=headers)
             assert response.status_code == 422
             assert "private sentinel" not in response.text and "testkey" not in response.text
+        for query in ("   ", "the and"):
+            assert client.post(path, json={**valid, "query": query}, headers=headers).status_code == 503
+        assert calls == [{**valid, "limit": 5}]
         assert client.post(path, params=valid, headers=headers).status_code == 422
         assert "private schedule" not in caplog.text and "testkey" not in caplog.text
     finally:
@@ -556,6 +560,8 @@ def test_private_search_omits_unverifiable_policy(monkeypatch):
     params = {"owner_id": "owner", "query": "synthetic task"}
     try:
         assert len(client.get("/v1/internal/memory/search", params=params, headers=headers).json()["memories"]) == 1
-        assert client.post("/v1/internal/memory/search", json=params, headers=headers).json() == {"memories": []}
+        response = client.post("/v1/internal/memory/search", json=params, headers=headers)
+        assert response.status_code == 503
+        assert "synthetic task" not in response.text
     finally:
         client.close()

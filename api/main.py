@@ -2059,13 +2059,12 @@ async def search_memories_post(request: Request):
             raise HTTPException(status_code=422, detail="Invalid search request")
         body.extend(chunk)
     try:
-        data = MemorySearchRequest.model_validate_json(body)
+        MemorySearchRequest.model_validate_json(body)
     except (ValidationError, ValueError):
         raise HTTPException(status_code=422, detail="Invalid search request") from None
-    await search_memories(owner_id=data.owner_id, query=data.query, limit=data.limit)
-    # Promoted memory rows have no authoritative policy classification. Source
-    # references and caller-supplied metadata do not establish access policy.
-    return MemorySearchResponse(memories=[])
+    # The shared service key does not establish the caller's owner, surface or
+    # current policy. Do not search or rank records until that boundary exists.
+    raise HTTPException(status_code=503, detail="Private memory search unavailable")
 
 
 @app.get(

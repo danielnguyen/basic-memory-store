@@ -498,7 +498,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
             assert response.status_code == 200, response.text
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": "owner-a", "query": query})
-            assert post.status_code == 200 and post.json() == {"memories": []}
+            assert post.status_code == 503
             memories = response.json()["memories"]
             assert [m["memory_id"] for m in memories] == [str(strong), str(weak)]
             assert all(m["owner_id"] == "owner-a" and m["freshness_state"] == "active" for m in memories)
@@ -509,7 +509,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
         for query in ("When does the otter club meet?", "fictional otter Tuesday afternoons"):
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": "owner-a", "query": query})
-            assert post.json() == {"memories": []}
+            assert post.status_code == 503
             assert [m["memory_id"] for m in search(query).json()["memories"]] == [str(schedule)]
         assert len(search("silver lighthouse", limit=1).json()["memories"]) == 1
         assert search("silver lighthouse", owner_id="owner-b").json()["memories"][0]["memory_id"] == str(foreign)
@@ -518,7 +518,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
                              ("owner-b", "silver lighthouse")):
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": owner, "query": query})
-            assert post.json() == {"memories": []}
+            assert post.status_code == 503
         for query in ("unicorn nebula", "'; DROP TABLE memory_items; --", "' OR 1=1; --"):
             assert search(query).json() == {"memories": []}
         for query in ("", "   ", "the and or", "!!!", "x" * 501):
@@ -549,6 +549,6 @@ def test_github_promotion_has_no_trusted_search_policy(monkeypatch, postgres_dat
         get = client.get("/v1/internal/memory/search", headers=headers, params=params)
         assert [m["memory_id"] for m in get.json()["memories"]] == [promoted.json()["memory"]["memory_id"]]
         post = client.post("/v1/internal/memory/search", headers=headers, json=params)
-        assert post.json() == {"memories": []}
+        assert post.status_code == 503
         assert client.post("/v1/internal/memory/search", headers=headers,
-                           json={**params, "owner_id": "owner-b"}).json() == {"memories": []}
+                           json={**params, "owner_id": "owner-b"}).status_code == 503

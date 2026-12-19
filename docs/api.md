@@ -800,14 +800,16 @@ MCP adapter binds that owner from server configuration instead of accepting it f
 
 For private chat text, use `POST /v1/internal/memory/search` with `X-API-Key`
 and a JSON body such as `{"owner_id":"owner-123","query":"silver lighthouse","limit":5}`.
-The body is limited to 4096 bytes and unknown fields are rejected. The POST uses the same search as GET and does not fall back to URL parameters.
-Promoted memory records currently have no authoritative domain, sensitivity or
-relationship classification. POST therefore omits all matches until a trusted policy
-source is available. An empty POST response does not establish that no memory exists.
-GET and the MCP adapter retain their existing behavior.
+The body is limited to 4096 bytes and unknown fields are rejected. POST currently
+returns 503 without searching: the shared service key does not verify the owner,
+private surface or current policy, and promoted records do not prove the absence of
+restrictions. A caller must treat 503 as unavailable, not as an empty result. CO must
+independently verify admitted identity, private surface, current policy and each
+record's restrictions before relevance processing or disclosure. A missing field in a
+legacy response is not proof that a record is unrestricted. GET and MCP are unchanged.
 Avoid logging request bodies or credentials at proxies and clients.
 
-`query` is plain text, 1–500 characters, with at least one English search term after
+For GET, `query` is plain text, 1–500 characters, with at least one English search term after
 PostgreSQL removes stop words. `limit` defaults to 5 and must be 1–10. Invalid input,
 including blank, punctuation-only and stop-word-only queries, returns 422. Questions
 such as “What did I save about the silver lighthouse?” match summaries by English
