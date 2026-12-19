@@ -539,3 +539,23 @@ def test_private_search_post_validation_and_parity(monkeypatch, caplog):
         assert "private schedule" not in caplog.text and "testkey" not in caplog.text
     finally:
         client.close()
+
+
+def test_private_search_omits_unverifiable_policy(monkeypatch):
+    async def search(**kwargs):
+        return [{"memory_id": str(uuid.uuid4()), "owner_id": kwargs["owner_id"],
+                 "summary": "synthetic task", "memory_type": "task", "source_refs": [],
+                 "status": "active", "promotion_state": "promoted", "freshness_state": "active",
+                 "updated_at": "2026-01-01T00:00:00Z",
+                 "policy_metadata": {"memory_domains": ["personal"], "sensitivity": "low"}}]
+
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "pg", types.SimpleNamespace(search_memory_items=search))
+    client = TestClient(main_module.app)
+    headers = {"X-API-Key": "testkey"}
+    params = {"owner_id": "owner", "query": "synthetic task"}
+    try:
+        assert len(client.get("/v1/internal/memory/search", params=params, headers=headers).json()["memories"]) == 1
+        assert client.post("/v1/internal/memory/search", json=params, headers=headers).json() == {"memories": []}
+    finally:
+        client.close()

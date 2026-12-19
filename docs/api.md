@@ -800,8 +800,11 @@ MCP adapter binds that owner from server configuration instead of accepting it f
 
 For private chat text, use `POST /v1/internal/memory/search` with `X-API-Key`
 and a JSON body such as `{"owner_id":"owner-123","query":"silver lighthouse","limit":5}`.
-The body is limited to 4096 bytes and unknown fields are rejected. The POST uses
-the same search and response as GET; it does not fall back to URL parameters.
+The body is limited to 4096 bytes and unknown fields are rejected. The POST uses the same search as GET and does not fall back to URL parameters.
+Promoted memory records currently have no authoritative domain, sensitivity or
+relationship classification. POST therefore omits all matches until a trusted policy
+source is available. An empty POST response does not establish that no memory exists.
+GET and the MCP adapter retain their existing behavior.
 Avoid logging request bodies or credentials at proxies and clients.
 
 `query` is plain text, 1–500 characters, with at least one English search term after

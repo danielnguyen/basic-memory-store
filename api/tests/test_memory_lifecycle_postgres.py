@@ -498,7 +498,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
             assert response.status_code == 200, response.text
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": "owner-a", "query": query})
-            assert post.status_code == 200 and post.json() == response.json()
+            assert post.status_code == 200 and post.json() == {"memories": []}
             memories = response.json()["memories"]
             assert [m["memory_id"] for m in memories] == [str(strong), str(weak)]
             assert all(m["owner_id"] == "owner-a" and m["freshness_state"] == "active" for m in memories)
@@ -509,8 +509,8 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
         for query in ("When does the otter club meet?", "fictional otter Tuesday afternoons"):
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": "owner-a", "query": query})
-            assert post.json() == search(query).json()
-            assert [m["memory_id"] for m in post.json()["memories"]] == [str(schedule)]
+            assert post.json() == {"memories": []}
+            assert [m["memory_id"] for m in search(query).json()["memories"]] == [str(schedule)]
         assert len(search("silver lighthouse", limit=1).json()["memories"]) == 1
         assert search("silver lighthouse", owner_id="owner-b").json()["memories"][0]["memory_id"] == str(foreign)
         assert search("silver lighthouse", owner_id="missing").json() == {"memories": []}
@@ -518,7 +518,7 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
                              ("owner-b", "silver lighthouse")):
             post = client.post("/v1/internal/memory/search", headers={"X-API-Key": "testkey"},
                                json={"owner_id": owner, "query": query})
-            assert post.json() == search(query, owner_id=owner).json()
+            assert post.json() == {"memories": []}
         for query in ("unicorn nebula", "'; DROP TABLE memory_items; --", "' OR 1=1; --"):
             assert search(query).json() == {"memories": []}
         for query in ("", "   ", "the and or", "!!!", "x" * 501):
@@ -529,3 +529,26 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
     with psycopg.connect(postgres_database) as conn:
         assert conn.execute("SELECT row_to_json(m) FROM memory_items m ORDER BY id").fetchall() == before
         assert conn.execute("SELECT count(*) FROM memory_events").fetchone() == events_before
+
+
+def test_github_promotion_has_no_trusted_search_policy(monkeypatch, postgres_database):
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "qdrant", FakeQdrant())
+    monkeypatch.setattr(main_module, "pg", PostgresStore(postgres_database))
+    headers = {"X-API-Key": "testkey", "X-Request-ID": "github-promotion"}
+    with TestClient(main_module.app) as client:
+        promoted = client.post("/v1/internal/memory/promote", headers=headers, json={
+            "request_id": "github-promotion", "owner_id": "owner-a", "memory_type": "task",
+            "summary": "Synthetic otter club meets Tuesday",
+            "source_refs": [{"ref_type": "github_issue", "ref_id": "example/1",
+                             "metadata": {"policy_metadata": {"memory_domains": ["personal"],
+                                                              "sensitivity": "low"}}}],
+        })
+        assert promoted.status_code == 200
+        params = {"owner_id": "owner-a", "query": "otter club"}
+        get = client.get("/v1/internal/memory/search", headers=headers, params=params)
+        assert [m["memory_id"] for m in get.json()["memories"]] == [promoted.json()["memory"]["memory_id"]]
+        post = client.post("/v1/internal/memory/search", headers=headers, json=params)
+        assert post.json() == {"memories": []}
+        assert client.post("/v1/internal/memory/search", headers=headers,
+                           json={**params, "owner_id": "owner-b"}).json() == {"memories": []}

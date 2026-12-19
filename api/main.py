@@ -2062,7 +2062,10 @@ async def search_memories_post(request: Request):
         data = MemorySearchRequest.model_validate_json(body)
     except (ValidationError, ValueError):
         raise HTTPException(status_code=422, detail="Invalid search request") from None
-    return await search_memories(owner_id=data.owner_id, query=data.query, limit=data.limit)
+    await search_memories(owner_id=data.owner_id, query=data.query, limit=data.limit)
+    # Promoted memory rows have no authoritative policy classification. Source
+    # references and caller-supplied metadata do not establish access policy.
+    return MemorySearchResponse(memories=[])
 
 
 @app.get(
