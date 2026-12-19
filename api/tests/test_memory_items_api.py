@@ -492,6 +492,76 @@ def test_search_validation_auth_empty_and_read_only(monkeypatch):
         assert response.status_code == 200
         assert response.json() == {"memories": []}
         assert calls[-1]["query"] == query
-    for method in ("post", "put", "patch", "delete"):
+    for method in ("put", "patch", "delete"):
         assert getattr(client, method)(path, headers=headers).status_code == 405
     client.close()
+
+
+def test_private_search_post_validation_and_parity(monkeypatch, caplog):
+    calls = []
+
+    async def search(**kwargs):
+        calls.append(kwargs)
+        if not kwargs["query"].strip() or kwargs["query"] == "the and":
+            raise ValueError("private input")
+        return []
+
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "pg", types.SimpleNamespace(search_memory_items=search))
+    path = "/v1/internal/memory/search"
+    headers = {"X-API-Key": "testkey"}
+    valid = {"owner_id": "owner", "query": "private schedule"}
+    client = TestClient(main_module.app)
+    try:
+        assert client.post(path, json=valid).status_code == 401
+        assert client.post(path, json=valid, headers={"X-API-Key": "wrong"}).status_code == 401
+        assert not calls
+        get = client.get(path, params=valid, headers=headers)
+        post = client.post(path, json=valid, headers=headers)
+        assert get.json() == {"memories": []}
+        assert post.status_code == 503
+        assert calls == [{**valid, "limit": 5}]
+        invalid = [
+            {**valid, "query": ""}, {**valid, "query": "x" * 501},
+            {**valid, "owner_id": ""}, {**valid, "owner_id": "x" * 161},
+            {**valid, "limit": 0}, {**valid, "limit": 11}, {**valid, "limit": "1.5"},
+            {**valid, "limit": True}, {**valid, "limit": False},
+            {**valid, "unknown_private_field": "private sentinel"},
+        ]
+        for payload in invalid:
+            response = client.post(path, json=payload, headers=headers)
+            assert response.status_code == 422
+            assert "private sentinel" not in response.text and "testkey" not in response.text
+        for content in (b'{"query":"private sentinel"', b'x' * 4097):
+            response = client.post(path, content=content, headers=headers)
+            assert response.status_code == 422
+            assert "private sentinel" not in response.text and "testkey" not in response.text
+        for query in ("   ", "the and"):
+            assert client.post(path, json={**valid, "query": query}, headers=headers).status_code == 503
+        assert calls == [{**valid, "limit": 5}]
+        assert client.post(path, params=valid, headers=headers).status_code == 422
+        assert "private schedule" not in caplog.text and "testkey" not in caplog.text
+    finally:
+        client.close()
+
+
+def test_private_search_omits_unverifiable_policy(monkeypatch):
+    async def search(**kwargs):
+        return [{"memory_id": str(uuid.uuid4()), "owner_id": kwargs["owner_id"],
+                 "summary": "synthetic task", "memory_type": "task", "source_refs": [],
+                 "status": "active", "promotion_state": "promoted", "freshness_state": "active",
+                 "updated_at": "2026-01-01T00:00:00Z",
+                 "policy_metadata": {"memory_domains": ["personal"], "sensitivity": "low"}}]
+
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "pg", types.SimpleNamespace(search_memory_items=search))
+    client = TestClient(main_module.app)
+    headers = {"X-API-Key": "testkey"}
+    params = {"owner_id": "owner", "query": "synthetic task"}
+    try:
+        assert len(client.get("/v1/internal/memory/search", params=params, headers=headers).json()["memories"]) == 1
+        response = client.post("/v1/internal/memory/search", json=params, headers=headers)
+        assert response.status_code == 503
+        assert "synthetic task" not in response.text
+    finally:
+        client.close()

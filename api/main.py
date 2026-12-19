@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Security, Request, Response
 from fastapi.security.api_key import APIKeyHeader
+from pydantic import ValidationError
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 
 from models import ConversationMessage, ConversationMessagesResponse, parse_message_cursor
@@ -143,6 +144,7 @@ from models import (
     MemoryEvaluateResponse,
     MemoryEventItem,
     MemoryItemResponse,
+    MemorySearchRequest,
     MemorySearchResponse,
     MemoryPromoteRequest,
     MemoryPromoteResponse,
@@ -2040,6 +2042,29 @@ async def search_memories(
     except ValueError:
         raise HTTPException(status_code=422, detail="Search requires an owner and meaningful query text")
     return MemorySearchResponse(memories=memories)
+
+
+@app.post(
+    "/v1/internal/memory/search",
+    response_model=MemorySearchResponse,
+    tags=["memory-internal"],
+    dependencies=[Depends(require_api_key)],
+    summary="Search current promoted summaries from a private request body",
+)
+async def search_memories_post(request: Request):
+    # Limit the streamed body before parsing; never return validation input to callers.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 4096:
+            raise HTTPException(status_code=422, detail="Invalid search request")
+        body.extend(chunk)
+    try:
+        MemorySearchRequest.model_validate_json(body)
+    except (ValidationError, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid search request") from None
+    # The shared service key does not establish the caller's owner, surface or
+    # current policy. Do not search or rank records until that boundary exists.
+    raise HTTPException(status_code=503, detail="Private memory search unavailable")
 
 
 @app.get(
