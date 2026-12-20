@@ -141,3 +141,18 @@ def test_unsupported_candidate_does_not_promote():
 
     assert out["decision"] == "suppress"
     assert "unsupported" in out["suppression_reasons"]
+
+
+def test_bridge_evidence_binds_version_and_normalizes_timestamps():
+    from services.memory_items import bridge_save_evidence
+
+    row = {"memory_id": "item", "owner_id": "owner", "memory_type": "core", "summary": "synthetic text",
+           "source_refs_json": [{"ref_id": "danielnguyen/test-repo#7"}],
+           "created_at": "2026-01-01 05:00:00+00:00", "updated_at": "2026-01-01 05:00:00+00:00"}
+    evidence = bridge_save_evidence(row, "githubmemory-123")
+    assert bridge_save_evidence({**row, "updated_at": "2026-01-01 00:00:00-05:00"}, "githubmemory-123") == evidence
+    assert "synthetic text" not in str(evidence)
+    for field, value in (("summary", "edited"), ("owner_id", "foreign"), ("memory_id", "other"),
+                         ("updated_at", "2026-01-02 05:00:00+00:00"), ("status", "retracted"),
+                         ("explanation_json", {"restricted": True}), ("scores_json", {"salience_score": 0.2})):
+        assert bridge_save_evidence({**row, field: value}, "githubmemory-123") != evidence

@@ -626,6 +626,59 @@ Related internal routes support episode extraction and retrieval, derived-data
 invalidation and replay, and bounded recall selection. These APIs own durable
 state transitions; runtime policy remains outside Basic Memory Store.
 
+### Verified explicit GitHub saves
+
+The existing promotion route accepts the GitHub inbox bridge's unchanged JSON:
+
+```json
+{
+  "request_id": "githubmemory-123",
+  "owner_id": "configured-owner",
+  "memory_type": "core",
+  "summary": "Clean the telescope every Tuesday",
+  "source_refs": [{
+    "ref_type": "github_issue",
+    "ref_id": "danielnguyen/test-repo#7",
+    "support_kind": "explicit_user_request"
+  }],
+  "explanation": {"source": "github_memory_ingest", "explicit_user_request": true},
+  "reinforce": false
+}
+```
+
+A verified save requires the normal `X-API-Key`, a matching `X-Request-ID`, and
+one `X-BMS-Memory-Bridge-Key`. Configure `BMS_MEMORY_BRIDGE_KEY` as a dedicated
+32–256 character printable ASCII secret, distinct from `MEMORY_API_KEY`, and
+`BMS_MEMORY_BRIDGE_OWNER_ID` as the single allowed owner. Provision the bridge
+credential only to the trusted inbox adapter. That adapter authenticates the
+numeric GitHub author and checks that the explicit request is untouched.
+The issue **ID** identifies the request (`githubmemory-123`); the issue
+**number** identifies the source (`danielnguyen/test-repo#7`). They are distinct.
+
+The verified path rejects duplicate headers or JSON members, extra fields,
+noncanonical references, invalid configuration and payloads that the existing
+admission evaluator does not approve with the supplied memory type. The bridge
+key establishes origin only; it grants no read or disclosure permissions.
+Missing the bridge header preserves ordinary promotion without origin proof.
+An invalid supplied bridge header returns 403 without falling back. Promotion
+validation errors omit submitted values.
+
+A server-created `promoted` event stores `reason.bridge_save` with schema
+`bms-bridge-save/v1`, owner, memory ID, request ID, GitHub reference, content
+digest and stored-version digest. It contains no additional copy of the memory
+text. Version hashing normalizes timestamps to UTC and binds content, provenance,
+metadata and lifecycle fields. Caller metadata cannot create this evidence.
+Existing debug readback exposes the memory and its historical events; a proof
+applies only to the version whose digest matches, not every later version of
+that memory. Ordinary edits do not inherit verification.
+
+Item writes and evidence commit together. Matching retries return the same
+memory with no added events; conflicting request reuse returns 409. A matching
+ordinary copy can be deliberately admitted through the verified path, retaining
+its identity and metadata and appending one promotion event. Withdrawn, expired,
+superseded, demoted or conflicting records cannot be revived by stale requests.
+Existing records receive no automatic verification.
+
 ## Direct chat retirement
 
 BMS `POST /v1/chat` and `POST /v1/orchestrate/chat` have been removed and return
