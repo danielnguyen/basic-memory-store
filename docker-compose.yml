@@ -131,6 +131,8 @@ services:
         condition: service_healthy
     environment:
       - MEMORY_API_KEY=${MEMORY_API_KEY}
+      - BMS_MEMORY_BRIDGE_KEY=${BMS_MEMORY_BRIDGE_KEY:-}
+      - BMS_MEMORY_BRIDGE_OWNER_ID=${BMS_MEMORY_BRIDGE_OWNER_ID:-}
       - PG_DSN=postgresql://memory_user:${POSTGRES_PASSWORD}@memory-db-postgres:5432/memory_db
       - QDRANT_URL=http://memory-db-qdrant:6333
       - QDRANT_COLLECTION=messages
