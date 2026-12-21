@@ -9,8 +9,20 @@ from settings import get_settings
 from clients.litellm import LiteLLMClient
 from storage.postgres import PostgresStore
 from storage.qdrant import QdrantStore
+from services.memory_items import index_verified_save
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+async def reindex_verified_saves(pg, qdrant, *, owner_id: str, memory_ids: list[UUID]) -> None:
+    """Explicit, bounded recovery, including saves verified before vector indexing existed."""
+    if not 1 <= len(memory_ids) <= 100:
+        raise ValueError("Supply between one and 100 verified save IDs")
+    for memory_id in dict.fromkeys(memory_ids):
+        try:
+            await index_verified_save(pg, qdrant, owner_id=owner_id, memory_id=memory_id)
+        except Exception:
+            logging.warning("Verified save reindex unavailable (continuing)")
 
 
 async def main() -> None:
@@ -20,7 +32,11 @@ async def main() -> None:
     ap.add_argument("--conversation-id", default=None, help="UUID string (optional)")
     ap.add_argument("--batch-size", type=int, default=500)
     ap.add_argument("--max", type=int, default=5000)
+    ap.add_argument("--verified-save-id", nargs="+", type=UUID, default=None,
+                    help="Repair only these verified saves (at most 100); no corpus scan.")
     args = ap.parse_args()
+    if args.verified_save_id is not None and not 1 <= len(args.verified_save_id) <= 100:
+        ap.error("Supply between one and 100 verified save IDs")
 
     settings = get_settings()
 
@@ -30,6 +46,9 @@ async def main() -> None:
 
     await pg.open()
     try:
+        if args.verified_save_id is not None:
+            await reindex_verified_saves(pg, qdrant, owner_id=args.owner_id, memory_ids=args.verified_save_id)
+            return
         conv_id = UUID(args.conversation_id) if args.conversation_id else None
 
         total = 0

@@ -1977,6 +1977,15 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
 
+    if verified_bridge:
+        try:
+            from services.memory_items import index_verified_save
+
+            await index_verified_save(pg, qdrant, owner_id=body.owner_id,
+                                      memory_id=result["memory"]["memory_id"])
+        except Exception:
+            logging.warning("Verified save indexing unavailable (non-fatal)")
+
     return MemoryPromoteResponse(
         request_id=request_id,
         memory=MemoryItemResponse(**shape_memory_item(result["memory"])),

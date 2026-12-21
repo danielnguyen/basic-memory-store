@@ -14,6 +14,7 @@ from models import (
     DerivedProvenance,
     ObservedMetadata,
     RetrievalBundle,
+    VerifiedSaveCandidate,
     RetrievalContainmentPolicy,
     RetrievalMessageItem,
     RetrievalOptions,
@@ -739,6 +740,7 @@ async def retrieve_ranked_messages(
     context: str = "retrieval",
     policy_filter: dict[str, Any] | None = None,
     policy_debug: dict[str, Any] | None = None,
+    vector_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     conversation_filter: str | None = None
     client_filter: str | None = None
@@ -757,6 +759,7 @@ async def retrieve_ranked_messages(
             min_score=opts.min_score,
             conversation_id=conversation_filter,
             client_id=client_filter,
+            **(vector_kwargs or {}),
             exclude_message_ids=exclude_message_ids,
             policy_filter=policy_filter,
         )
@@ -830,6 +833,66 @@ async def retrieve_ranked_messages(
     }
 
 
+async def retrieve_verified_saves(
+    *, pg: Any, qdrant: Any, owner_id: str, query: str,
+    opts: RetrievalOptions, vector_kwargs: dict[str, Any],
+) -> list[VerifiedSaveCandidate]:
+    """Keyword priority, semantic discovery, then independent current-version verification."""
+    try:
+        keyword = await pg.get_verified_save_candidates(owner_id=owner_id, query=query, limit=90)
+        try:
+            hits = await qdrant.search_verified_saves(owner_id=owner_id, query=query, **vector_kwargs)
+        except Exception:
+            logging.warning("Verified save vector retrieval unavailable")
+            hits = []
+        ids = [UUID(row["memory_id"]) for row in keyword]
+        valid_hits = {}
+        for hit in hits[:10]:
+            try:
+                mid = UUID(hit.memory_id)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if math.isfinite(hit.score) and hit.score >= opts.min_score:
+                valid_hits[str(mid)] = hit
+                ids.append(mid)
+        # Re-read even keyword candidates: neither an earlier fetch nor a vector is authority.
+        current = await pg.get_verified_save_candidates(
+            owner_id=owner_id, memory_ids=list(dict.fromkeys(ids)),
+        )
+        current_by_id = {row["memory_id"]: row for row in current}
+        keyword_by_id = {row["memory_id"]: row for row in keyword}
+        ordered_ids = list(keyword_by_id) + [
+            mid for mid, hit in sorted(valid_hits.items(), key=lambda pair: pair[1].score, reverse=True)
+            if mid not in keyword_by_id
+        ]
+        candidates = []
+        for mid in ordered_ids:
+            row = current_by_id.get(mid)
+            if row is None or not _in_time_window(row.get("updated_at"), opts.time_window):
+                continue
+            direct = keyword_by_id.get(mid)
+            hit = valid_hits.get(mid)
+            paths = []
+            if direct and direct["version_digest"] == row["version_digest"]:
+                paths.append("keyword")
+            if hit and hit.version_digest == row["version_digest"]:
+                paths.append("semantic")
+            if not paths:
+                continue
+            candidates.append(VerifiedSaveCandidate(
+                memory_id=mid, owner_id=row["owner_id"], memory_type=row["memory_type"],
+                summary=row["summary"], source_refs=row["source_refs_json"],
+                version_digest=row["version_digest"], matched_by=paths,
+                semantic_score=hit.score if "semantic" in paths else None,
+            ))
+            if len(candidates) == 3:
+                break
+        return candidates
+    except Exception:
+        logging.warning("Verified save verification unavailable; withholding candidates")
+        return []
+
+
 async def build_retrieval_bundle(
     *,
     pg: Any,
@@ -841,10 +904,27 @@ async def build_retrieval_bundle(
     query: str,
     opts: RetrievalOptions,
     include_artifacts: bool = True,
+    include_verified_saves: bool = True,
     allowed_memory_domains: list[str] | None = None,
     blocked_memory_domains: list[str] | None = None,
     containment_policy: RetrievalContainmentPolicy | None = None,
 ) -> RetrievalBundle:
+    vector_kwargs: dict[str, Any] = {}
+    if hasattr(qdrant, "embed_query"):
+        try:
+            vector_kwargs["query_vector"] = await qdrant.embed_query(query)
+        except Exception:
+            # Empty vector fails each search without repeating failed embedding work.
+            vector_kwargs["query_vector"] = []
+    verified_saves = []
+    # Saves have no stored client/conversation/domain/sensitivity metadata. Missing
+    # metadata cannot grant permission under any requested restriction.
+    if (include_verified_saves and opts.scope == "owner" and containment_policy is None
+            and allowed_memory_domains is None and not blocked_memory_domains):
+        verified_saves = await retrieve_verified_saves(
+            pg=pg, qdrant=qdrant, owner_id=owner_id, query=query, opts=opts,
+            vector_kwargs=vector_kwargs,
+        )
     policy_debug = _mandatory_debug_state(containment_policy)
     message_policy_filter = _containment_filter(containment_policy, artifact=False)
     artifact_policy_filter = _containment_filter(containment_policy, artifact=True)
@@ -860,6 +940,7 @@ async def build_retrieval_bundle(
         context="retrieve_bundle",
         policy_filter=message_policy_filter,
         policy_debug=policy_debug,
+        vector_kwargs=vector_kwargs,
     )
     ranked_semantic = message_results["ranked_semantic"]
 
@@ -875,6 +956,7 @@ async def build_retrieval_bundle(
     elif artifact_k > 0:
         try:
             artifact_hits = await qdrant.search_artifact_chunks(
+                **vector_kwargs,
                 owner_id=owner_id,
                 query=query,
                 k=min(max(artifact_k * 20, artifact_k), 100) if artifact_policy_filter is not None else artifact_k,
@@ -1130,12 +1212,14 @@ async def build_retrieval_bundle(
         [s.content for s in recent_items]
         + [s.content for s in semantic_items]
         + [s.snippet for s in artifact_refs]
+        + [s.summary for s in verified_saves]
     )
     has_code_like_content = any(tok in all_content for tok in ("```", "def ", "class ", "import ", "{", "};"))
     estimated_chars = len(all_content) + sum(len(s.tool_evidence or "") for s in recent_items)
     token_estimate_total = max(1, estimated_chars // 4) if estimated_chars else None
 
     return RetrievalBundle(
+        verified_saves=verified_saves,
         recent=recent_items,
         semantic=semantic_items,
         artifact_refs=artifact_refs,
@@ -1345,6 +1429,7 @@ async def build_retrieval_response_payload(
             query=normalized_query,
             opts=opts,
             include_artifacts=False,
+            include_verified_saves=False,
             allowed_memory_domains=allowed_memory_domains,
             blocked_memory_domains=blocked_memory_domains,
             containment_policy=containment_policy,
@@ -1369,6 +1454,7 @@ async def build_retrieval_response_payload(
             query=normalized_query,
             opts=opts,
             include_artifacts=False,
+            include_verified_saves=False,
             allowed_memory_domains=allowed_memory_domains,
             blocked_memory_domains=blocked_memory_domains,
             containment_policy=containment_policy,
