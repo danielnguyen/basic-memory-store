@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, NAMESPACE_URL, uuid5
 
 from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
@@ -28,6 +28,13 @@ class Embedder(Protocol):
 @dataclass
 class RetrievalHit:
     message_id: str
+    score: float
+
+
+@dataclass
+class VerifiedSaveHit:
+    memory_id: str
+    version_digest: str
     score: float
 
 
@@ -244,6 +251,40 @@ class QdrantStore:
             points=[point],
         )
 
+    async def embed_query(self, query: str) -> list[float]:
+        return (await self.embedder.embed_texts(self.embed_model, [query]))[0]
+
+    async def upsert_verified_save_vector(self, item: dict[str, Any]) -> None:
+        vector = await self.embed_query(item["summary"])
+        self.ensure_collection(vector_size=len(vector))
+        # Separate namespace from canonical message and artifact UUIDs. No text payload.
+        point_id = uuid5(NAMESPACE_URL, "bms:verified_save:" + item["owner_id"] + ":" + item["memory_id"])
+        self.client.upsert(collection_name=self.collection, points=[PointStruct(
+            id=str(point_id), vector=vector, payload={
+                "ref_type": "verified_save", "owner_id": item["owner_id"],
+                "memory_id": item["memory_id"], "version_digest": item["version_digest"],
+            },
+        )])
+
+    async def search_verified_saves(
+        self, *, owner_id: str, query: str, query_vector: list[float] | None = None,
+    ) -> list[VerifiedSaveHit]:
+        vector = query_vector if query_vector is not None else await self.embed_query(query)
+        if not vector:
+            raise ValueError("Query embedding unavailable")
+        self.ensure_collection(vector_size=len(vector))
+        points = self.client.search(
+            collection_name=self.collection, query_vector=vector, limit=10,
+            query_filter=Filter(must=[
+                FieldCondition(key="owner_id", match=MatchValue(value=owner_id)),
+                FieldCondition(key="ref_type", match=MatchValue(value="verified_save")),
+            ]),
+        )
+        return [VerifiedSaveHit(str(p.payload["memory_id"]), str(p.payload["version_digest"]), float(p.score))
+                for p in points if p.payload and p.payload.get("owner_id") == owner_id
+                and p.payload.get("ref_type") == "verified_save" and p.score is not None
+                and "memory_id" in p.payload and "version_digest" in p.payload]
+
     async def mark_derived_text_vector_inactive(
         self,
         *,
@@ -266,9 +307,12 @@ class QdrantStore:
         min_score: float = 0.25,
         exclude_message_ids: list[str] | None = None,
         policy_filter: dict[str, Any] | None = None,
+        query_vector: list[float] | None = None,
     ) -> list[RetrievalHit]:
 
-        qvec = (await self.embedder.embed_texts(self.embed_model, [query]))[0]
+        qvec = query_vector if query_vector is not None else await self.embed_query(query)
+        if not qvec:
+            raise ValueError("Query embedding unavailable")
         self.ensure_collection(vector_size=len(qvec))
 
         must = [
@@ -319,8 +363,11 @@ class QdrantStore:
         client_id: str | None = None,
         conversation_id: UUID | str | None = None,
         policy_filter: dict[str, Any] | None = None,
+        query_vector: list[float] | None = None,
     ) -> list[ArtifactChunkHit]:
-        qvec = (await self.embedder.embed_texts(self.embed_model, [query]))[0]
+        qvec = query_vector if query_vector is not None else await self.embed_query(query)
+        if not qvec:
+            raise ValueError("Query embedding unavailable")
         self.ensure_collection(vector_size=len(qvec))
 
         must: list[Any] = [

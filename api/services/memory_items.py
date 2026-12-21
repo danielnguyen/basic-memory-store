@@ -111,3 +111,18 @@ def bridge_save_evidence(row: dict[str, Any], request_id: str) -> dict[str, Any]
         }).encode("utf-8")).hexdigest(),
         "version_digest": sha256(_compact_json(version).encode("utf-8")).hexdigest(),
     }
+
+
+async def index_verified_save(pg: Any, qdrant: Any, *, owner_id: str, memory_id: Any) -> bool:
+    """Verify the current durable version before sending any summary to the embedder.
+
+    Also used by targeted recovery: python -m tools.reindex --owner-id OWNER
+    --verified-save-id UUID [UUID ...]. Replaying promotion repairs missed indexing too.
+    """
+    from uuid import UUID
+
+    rows = await pg.get_verified_save_candidates(owner_id=owner_id, memory_ids=[UUID(str(memory_id))])
+    if not rows:
+        return False
+    await qdrant.upsert_verified_save_vector(rows[0])
+    return True

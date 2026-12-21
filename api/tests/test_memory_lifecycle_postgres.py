@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import types
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import psycopg
+import pytest
 
 import main as main_module
 from services.memory_lifecycle import DURABLE_MEMORY_STATUSES
@@ -757,3 +758,279 @@ def test_bridge_procedural_save_uses_existing_admission(monkeypatch, postgres_da
             proof = conn.execute("SELECT reason_json->'bridge_save' FROM memory_events WHERE event_type = 'promoted'").fetchone()[0]
             assert proof["memory_id"] == saved.json()["memory"]["memory_id"]
             assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 1
+
+
+class SaveEmbedder:
+    """Controlled vectors exercise discovery; this is not a model-quality benchmark."""
+    def __init__(self):
+        self.calls = []
+        self.fail = False
+
+    async def embed_texts(self, model, texts):
+        self.calls.append((model, texts))
+        if self.fail:
+            raise RuntimeError("synthetic embedder outage")
+        return [[0.8, 0.6, 0.0] if text.startswith("Observe") else [1.0, 0.0, 0.0] for text in texts]
+
+
+def _save_vectors():
+    from qdrant_client import QdrantClient
+    from storage.qdrant import QdrantStore
+
+    embedder = SaveEmbedder()
+    store = QdrantStore("http://unused", "synthetic-saves", embedder, "test-embed")
+    store.client.close()
+    store.client = QdrantClient(":memory:")
+    return store, embedder
+
+
+def _save_retrieve(client, cid, query="telescope", **patch):
+    payload = {
+        "request_id": "retrieve-saves", "owner_id": "bridge-owner", "query": query,
+        "retrieval": {"scope": "owner", "k": 2, "min_score": 1.0},
+        "include_artifacts": True,
+    }
+    payload.update(patch)
+    return client.post(f"/v2/conversations/{cid}/retrieve",
+                       headers={"X-API-Key": "testkey", "X-Request-ID": "retrieve-saves"}, json=payload)
+
+
+def _fresh_save_conversation(client):
+    cid = client.portal.call(main_module.pg.create_conversation, "bridge-owner", "new-client")
+    # Unrelated canonical history must survive saves, failed embedding, and verification failure.
+    client.portal.call(main_module.pg.add_message, cid, "bridge-owner", "user", "Unrelated history")
+    return cid
+
+
+def test_verified_saves_http_keyword_paraphrase_shortlist_and_shared_embedding(monkeypatch, postgres_database):
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        first = _bridge_post(client, _bridge_request()).json()["memory"]
+        for number in (8, 9, 10):
+            payload = _bridge_request(f"githubmemory-{number}", number)
+            payload["summary"] = "Observe the planets every Friday"
+            assert _bridge_post(client, payload).status_code == 200
+        # Same verified request indexes idempotently, without creating duplicate points.
+        assert _bridge_post(client, _bridge_request()).status_code == 200
+        assert vectors.client.count(vectors.collection).count == 4
+        points = vectors.client.scroll(vectors.collection, limit=10)[0]
+        assert all(set(p.payload) == {"ref_type", "owner_id", "memory_id", "version_digest"} for p in points)
+        assert str(first["memory_id"]) not in {str(p.id) for p in points}
+        assert client.portal.call(lambda: vectors.search(owner_id="bridge-owner", query="telescope")) == []
+        assert client.portal.call(lambda: vectors.search_artifact_chunks(
+            owner_id="bridge-owner", query="telescope", k=3, min_score=0.0)) == []
+        cid = _fresh_save_conversation(client)
+        before = len(embedder.calls)
+        response = _save_retrieve(client, cid)
+        assert response.status_code == 200, response.text
+        bundle = response.json()["bundle"]
+        assert len(embedder.calls) == before + 1  # saves + messages + artifacts share one query vector
+        assert len(bundle["verified_saves"]) == 3
+        direct = bundle["verified_saves"][0]
+        assert direct["memory_id"] == first["memory_id"]
+        assert direct["summary"] == first["summary"]
+        assert direct["source_refs"] == first["source_refs"]
+        assert direct["matched_by"] == ["keyword", "semantic"]
+        assert "conversation_id" not in direct and "message_id" not in direct
+        assert [row["content"] for row in bundle["recent"]] == ["Unrelated history"]
+        assert bundle["semantic"] == [] and bundle["artifact_refs"] == []
+        assert bundle["observed_metadata"]["estimated_chars"] <= 200
+        assert bundle["token_estimate_total"] <= 50
+        paraphrase = "Maintain optical equipment before dawn"
+        with psycopg.connect(postgres_database) as conn:
+            overlap = conn.execute("""SELECT tsvector_to_array(to_tsvector('english', %s)) &&
+                tsvector_to_array(to_tsvector('english', %s))""", (first["summary"], paraphrase)).fetchone()[0]
+            assert not overlap
+        result = _save_retrieve(client, cid, paraphrase).json()["bundle"]["verified_saves"]
+        assert first["memory_id"] in {row["memory_id"] for row in result}
+        assert all(row["matched_by"] == ["semantic"] for row in result)
+        near_miss = _save_retrieve(client, cid, "What time does the telescope cleaning finish?").json()
+        assert 1 <= len(near_miss["bundle"]["verified_saves"]) <= 3
+        assert "answer" not in near_miss and "selected" not in near_miss
+        # Keyword-only comparison: no semantic discovery, direct hits survive high min_score.
+        embedder.fail = True
+        assert _save_retrieve(client, cid, paraphrase).json()["bundle"]["verified_saves"] == []
+        fallback = _save_retrieve(client, cid).json()["bundle"]
+        assert [r["memory_id"] for r in fallback["verified_saves"]] == [first["memory_id"]]
+        assert fallback["verified_saves"][0]["matched_by"] == ["keyword"]
+        assert fallback["recent"][0]["content"] == "Unrelated history"
+
+
+@pytest.mark.parametrize("change", [
+    "ordinary", "missing_proof", "forged_proof", "stale_proof", "changed_version",
+    "wrong_owner", "expired", "retracted", "superseded", "demoted", "mismatched_vector",
+    "mismatched_identity", "wrong_event_type",
+])
+def test_verified_save_exclusions_before_embedding_and_on_both_retrieval_paths(
+    monkeypatch, postgres_database, change,
+):
+    from services.memory_items import index_verified_save
+    from psycopg.types.json import Json
+
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        saved = _bridge_post(client, _bridge_request(), verified=change != "ordinary").json()["memory"]
+        mid = saved["memory_id"]
+        with psycopg.connect(postgres_database) as conn:
+            if change == "missing_proof":
+                conn.execute("DELETE FROM memory_events WHERE memory_id = %s", (mid,))
+            elif change == "stale_proof":
+                conn.execute("UPDATE memory_events SET reason_json = jsonb_set(reason_json, '{bridge_save,version_digest}', '\"old-version\"') WHERE memory_id = %s", (mid,))
+            elif change == "forged_proof":
+                conn.execute("UPDATE memory_events SET reason_json = %s WHERE memory_id = %s",
+                             (Json({"request_id": "forged", "bridge_save": {"schema": "bms-bridge-save/v1"}}), mid))
+            elif change == "wrong_event_type":
+                conn.execute("UPDATE memory_events SET event_type = 'reinforced' WHERE memory_id = %s", (mid,))
+            elif change == "changed_version":
+                conn.execute("UPDATE memory_items SET summary = 'telescope changed private content' WHERE id = %s", (mid,))
+            elif change == "wrong_owner":
+                conn.execute("UPDATE memory_items SET owner_id = 'different-owner' WHERE id = %s", (mid,))
+            elif change == "expired":
+                conn.execute("UPDATE memory_items SET expires_at = now() - interval '1 day' WHERE id = %s", (mid,))
+            elif change == "retracted":
+                conn.execute("UPDATE memory_items SET status = 'retracted' WHERE id = %s", (mid,))
+            elif change == "superseded":
+                conn.execute("UPDATE memory_items SET superseded_by_memory_id = id WHERE id = %s", (mid,))
+            elif change == "demoted":
+                conn.execute("UPDATE memory_items SET promotion_state = 'candidate' WHERE id = %s", (mid,))
+        if change in {"mismatched_vector", "mismatched_identity"}:
+            point = vectors.client.scroll(vectors.collection)[0][0]
+            patch = {"version_digest": "stale-version"} if change == "mismatched_vector" else {"memory_id": str(uuid4())}
+            vectors.client.set_payload(vectors.collection, {**patch, "summary": "untrusted payload text"}, [point.id])
+        if change == "ordinary":
+            from qdrant_client.models import PointStruct
+
+            # Simulate an untrusted vector for an ordinary lookalike without embedding its text.
+            vectors.ensure_collection(vector_size=3)
+            vectors.client.upsert(vectors.collection, [PointStruct(
+                id=str(uuid4()), vector=[1.0, 0.0, 0.0], payload={"ref_type": "verified_save",
+                    "owner_id": "bridge-owner", "memory_id": mid, "version_digest": "unverified"})])
+        before = len(embedder.calls)
+        indexed = client.portal.call(lambda: index_verified_save(
+            main_module.pg, vectors, owner_id="bridge-owner", memory_id=mid)) if change not in {"mismatched_vector", "mismatched_identity"} else True
+        if change not in {"mismatched_vector", "mismatched_identity"}:
+            assert not indexed
+            assert len(embedder.calls) == before  # ineligible summary never sent to embedder
+        cid = _fresh_save_conversation(client)
+        for query in ("telescope", "Maintain optical equipment before dawn"):
+            response = _save_retrieve(client, cid, query)
+            assert response.status_code == 200, response.text
+            rows = response.json()["bundle"]["verified_saves"]
+            if change in {"mismatched_vector", "mismatched_identity"} and query == "telescope":
+                assert len(rows) == 1 and rows[0]["matched_by"] == ["keyword"]
+                assert rows[0]["summary"] == saved["summary"]
+            else:
+                assert rows == []
+            assert "untrusted payload text" not in response.text
+
+
+def test_verified_save_http_restrictions_and_raw_mode(monkeypatch, postgres_database):
+    from test_retrieve_bundle_mvp import _mandatory_policy
+
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        assert _bridge_post(client, _bridge_request()).status_code == 200
+        cid = _fresh_save_conversation(client)
+        patches = [
+            {"retrieval": {"scope": "conversation"}}, {"retrieval": {"scope": "client"}},
+            {"allowed_memory_domains": []}, {"allowed_memory_domains": ["technical"]},
+            {"blocked_memory_domains": ["personal"]}, {"containment_policy": _mandatory_policy()},
+            {"mode": "raw"},
+        ]
+        for patch in patches:
+            response = _save_retrieve(client, cid, **patch)
+            assert response.status_code == 200, response.text
+            assert response.json()["bundle"]["verified_saves"] == []
+        assert _save_retrieve(client, cid, owner_id="other-owner").status_code == 404
+        assert _save_retrieve(client, uuid4()).status_code == 404
+        assert client.post(f"/v2/conversations/{cid}/retrieve", json={}).status_code == 401
+        incompatible = _save_retrieve(client, cid, allowed_memory_domains=["personal"], containment_policy=_mandatory_policy())
+        assert incompatible.status_code == 422
+        assert len(_save_retrieve(client, cid).json()["bundle"]["verified_saves"]) == 1
+        foreign_cid = client.portal.call(main_module.pg.create_conversation, "other-owner", "other-client")
+        foreign = _save_retrieve(client, foreign_cid, owner_id="other-owner")
+        assert foreign.status_code == 200
+        assert foreign.json()["bundle"]["verified_saves"] == []
+
+
+def test_verified_save_index_recovery_outages_timezone_and_verification_failure(monkeypatch, postgres_database):
+    from tools.reindex import reindex_verified_saves
+    from psycopg.conninfo import make_conninfo
+
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        embedder.fail = True
+        result = _bridge_post(client, _bridge_request())
+        assert result.status_code == 200  # durable save survives embedding outage
+        mid = UUID(result.json()["memory"]["memory_id"])
+        embedder.fail = False
+        original_upsert = vectors.client.upsert
+        monkeypatch.setattr(vectors.client, "upsert", lambda **kw: (_ for _ in ()).throw(RuntimeError("synthetic vector outage")))
+        assert _bridge_post(client, _bridge_request()).status_code == 200
+        # The failed vector write also leaves keyword fallback available.
+        cid = _fresh_save_conversation(client)
+        assert _save_retrieve(client, cid).json()["bundle"]["verified_saves"][0]["matched_by"] == ["keyword"]
+        monkeypatch.setattr(vectors.client, "upsert", original_upsert)
+        # Explicit ID recovery repairs already verified records without promotion or corpus scan.
+        client.portal.call(lambda: reindex_verified_saves(main_module.pg, vectors, owner_id="bridge-owner", memory_ids=[mid, mid]))
+        # Exercise the public CLI branch with the same disposable PostgreSQL and vectors.
+        import sys
+        from tools import reindex
+
+        monkeypatch.setattr(sys, "argv", ["reindex", "--owner-id", "bridge-owner", "--verified-save-id", str(mid)])
+        monkeypatch.setattr(reindex, "get_settings", lambda: types.SimpleNamespace(
+            pg_dsn=postgres_database, litellm_base_url="http://unused", litellm_api_key="testkey",
+            qdrant_url="http://unused", qdrant_collection="synthetic-saves", embed_model="test-embed"))
+        monkeypatch.setattr(reindex, "QdrantStore", lambda *args: vectors)
+        client.portal.call(reindex.main)
+        assert vectors.client.count(vectors.collection).count == 1
+        vectors.client.delete(vectors.collection, [vectors.client.scroll(vectors.collection)[0][0].id])
+        assert vectors.client.count(vectors.collection).count == 0
+        # Replaying a verified save repairs a lost vector too.
+        assert _bridge_post(client, _bridge_request()).status_code == 200
+        assert vectors.client.count(vectors.collection).count == 1
+        cid = _fresh_save_conversation(client)
+        original_search = vectors.client.search
+        monkeypatch.setattr(vectors.client, "search", lambda **kw: (_ for _ in ()).throw(RuntimeError("synthetic outage")))
+        fallback = _save_retrieve(client, cid).json()["bundle"]
+        assert fallback["verified_saves"][0]["matched_by"] == ["keyword"]
+        assert fallback["recent"][0]["content"] == "Unrelated history"
+        monkeypatch.setattr(vectors.client, "search", original_search)
+        # Verification failure withholds candidates and preserves canonical history.
+        async def fail_verification(**kwargs):
+            raise RuntimeError("synthetic database verification failure")
+        monkeypatch.setattr(main_module.pg, "get_verified_save_candidates", fail_verification)
+        fallback = _save_retrieve(client, cid).json()["bundle"]
+        assert fallback["verified_saves"] == [] and fallback["recent"]
+    toronto = make_conninfo(postgres_database, options="-c timezone=America/Toronto")
+    with _bridge_client(monkeypatch, toronto) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        response = _save_retrieve(client, cid)
+        assert response.status_code == 200
+        assert len(response.json()["bundle"]["verified_saves"]) == 1
+
+
+def test_verified_saves_recheck_after_discovery_withdrawal(monkeypatch, postgres_database):
+    vectors, _ = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        mid = _bridge_post(client, _bridge_request()).json()["memory"]["memory_id"]
+        cid = _fresh_save_conversation(client)
+        original = main_module.pg.get_verified_save_candidates
+
+        async def withdraw_after_keyword(**kwargs):
+            rows = await original(**kwargs)
+            if kwargs.get("query") is not None:
+                with psycopg.connect(postgres_database) as conn:
+                    conn.execute("UPDATE memory_items SET status = 'retracted' WHERE id = %s", (mid,))
+            return rows
+
+        monkeypatch.setattr(main_module.pg, "get_verified_save_candidates", withdraw_after_keyword)
+        response = _save_retrieve(client, cid)
+        assert response.status_code == 200
+        assert response.json()["bundle"]["verified_saves"] == []
+        assert response.json()["bundle"]["recent"]

@@ -782,7 +782,20 @@ class ObservedMetadata(BaseModel):
     estimated_chars: int = 0
 
 
+class VerifiedSaveCandidate(BaseModel):
+    """Discovery only: ranking does not establish that a save answers the query."""
+    memory_id: str
+    owner_id: str
+    memory_type: str
+    summary: str = Field(..., max_length=4000)
+    source_refs: List[Dict[str, Any]] = Field(..., max_length=50)
+    version_digest: str
+    matched_by: List[Literal["keyword", "semantic"]]
+    semantic_score: Optional[float] = None
+
+
 class RetrievalBundle(BaseModel):
+    verified_saves: List[VerifiedSaveCandidate] = Field(default_factory=list, max_length=3)
     recent: List[RetrievalMessageItem] = Field(default_factory=list)
     semantic: List[RetrievalMessageItem] = Field(default_factory=list)
     artifact_refs: List[ArtifactRef] = Field(default_factory=list)

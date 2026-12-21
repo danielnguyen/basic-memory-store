@@ -4311,6 +4311,83 @@ class PostgresStore:
                   "confidence", "status", "promotion_state", "expires_at", "updated_at")
         return [{**dict(zip(fields, row)), "freshness_state": "active"} for row in rows]
 
+    async def get_verified_save_candidates(
+        self, *, owner_id: str, query: str | None = None,
+        memory_ids: list[UUID] | None = None, limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Bounded authoritative read; vector payloads and source shape confer no trust."""
+        if not 1 <= limit <= 100 or (memory_ids is not None and len(memory_ids) > 100):
+            raise ValueError("Invalid candidate bound")
+        if query is None and memory_ids is None:
+            raise ValueError("A query or explicit memory IDs are required")
+        if memory_ids == []:
+            return []
+        columns = """
+            m.id, m.owner_id, m.memory_type, m.summary, m.source_refs_json, m.source_ref_hash,
+            m.scores_json, m.promotion_state, m.status, m.supersedes_memory_id,
+            m.superseded_by_memory_id, m.last_reinforced_at, m.expires_at,
+            m.derivation_version, m.confidence, m.explanation_json, m.generation_trace_id,
+            m.created_at, m.updated_at
+        """
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET TRANSACTION READ ONLY")
+                await conn.execute("SET LOCAL statement_timeout = '2s'")
+                async with conn.cursor() as cur:
+                    search_query = None
+                    if query is not None:
+                        await cur.execute(
+                            """SELECT string_agg(quote_literal(term), ' | ')::tsquery
+                               FROM unnest(tsvector_to_array(to_tsvector('english', %s))) AS term""",
+                            (query,),
+                        )
+                        search_query = (await cur.fetchone())[0]
+                        if search_query is None:
+                            return []
+                    conditions = [
+                        "m.owner_id = %s", "m.status = 'active'",
+                        "m.promotion_state = 'promoted'", "m.superseded_by_memory_id IS NULL",
+                        "(m.expires_at IS NULL OR m.expires_at > CURRENT_TIMESTAMP)",
+                    ]
+                    params: list[Any] = [owner_id]
+                    if memory_ids is not None:
+                        conditions.append("m.id = ANY(%s)")
+                        params.append(memory_ids)
+                    order = "m.updated_at DESC, m.id ASC"
+                    if search_query is not None:
+                        conditions.append("to_tsvector('english', m.summary) @@ %s::tsquery")
+                        params.append(search_query)
+                        order = "ts_rank(to_tsvector('english', m.summary), %s::tsquery) DESC, " + order
+                        params.append(search_query)
+                    params.append(limit)
+                    await cur.execute(
+                        f"""SELECT {columns}, proof.reasons
+                            FROM memory_items m
+                            JOIN LATERAL (
+                                SELECT jsonb_agg(e.reason_json) AS reasons FROM memory_events e
+                                WHERE e.memory_id = m.id AND e.owner_id = m.owner_id
+                                  AND e.event_type = 'promoted' AND e.reason_json ? 'bridge_save'
+                            ) proof ON proof.reasons IS NOT NULL
+                            WHERE {' AND '.join(conditions)} ORDER BY {order} LIMIT %s""",
+                        params,
+                    )
+                    rows = await cur.fetchall()
+        candidates = []
+        for row in rows:
+            item = self._memory_item_from_row(row[:19])
+            for reason in row[19]:
+                if not isinstance(reason, dict):
+                    continue
+                request_id = reason.get("request_id")
+                try:
+                    expected = bridge_save_evidence(item, request_id)
+                except (KeyError, ValueError, TypeError, IndexError):
+                    continue
+                if isinstance(request_id, str) and request_id and reason.get("bridge_save") == expected:
+                    candidates.append({**item, "version_digest": expected["version_digest"]})
+                    break
+        return candidates
+
     async def get_memory_debug(self, memory_id: UUID, owner_id: str) -> dict[str, Any] | None:
         select_cols = """
             id, owner_id, memory_type, summary, source_refs_json, source_ref_hash,
