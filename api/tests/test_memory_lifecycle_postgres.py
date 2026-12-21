@@ -821,8 +821,9 @@ def test_verified_saves_http_keyword_paraphrase_shortlist_and_shared_embedding(m
         assert client.portal.call(lambda: vectors.search_artifact_chunks(
             owner_id="bridge-owner", query="telescope", k=3, min_score=0.0)) == []
         cid = _fresh_save_conversation(client)
+        shortlist_options = {"scope": "owner", "k": 2, "min_score": 0.25}
         before = len(embedder.calls)
-        response = _save_retrieve(client, cid)
+        response = _save_retrieve(client, cid, retrieval=shortlist_options)
         assert response.status_code == 200, response.text
         bundle = response.json()["bundle"]
         assert len(embedder.calls) == before + 1  # saves + messages + artifacts share one query vector
@@ -842,16 +843,16 @@ def test_verified_saves_http_keyword_paraphrase_shortlist_and_shared_embedding(m
             overlap = conn.execute("""SELECT tsvector_to_array(to_tsvector('english', %s)) &&
                 tsvector_to_array(to_tsvector('english', %s))""", (first["summary"], paraphrase)).fetchone()[0]
             assert not overlap
-        result = _save_retrieve(client, cid, paraphrase).json()["bundle"]["verified_saves"]
+        result = _save_retrieve(client, cid, paraphrase, retrieval=shortlist_options).json()["bundle"]["verified_saves"]
         assert first["memory_id"] in {row["memory_id"] for row in result}
         assert all(row["matched_by"] == ["semantic"] for row in result)
-        near_miss = _save_retrieve(client, cid, "What time does the telescope cleaning finish?").json()
+        near_miss = _save_retrieve(client, cid, "What time does the telescope cleaning finish?", retrieval=shortlist_options).json()
         assert 1 <= len(near_miss["bundle"]["verified_saves"]) <= 3
         assert "answer" not in near_miss and "selected" not in near_miss
-        # Keyword-only comparison: no semantic discovery, direct hits survive high min_score.
+        # Keyword-only comparison: no semantic discovery, direct hits survive vector failure.
         embedder.fail = True
-        assert _save_retrieve(client, cid, paraphrase).json()["bundle"]["verified_saves"] == []
-        fallback = _save_retrieve(client, cid).json()["bundle"]
+        assert _save_retrieve(client, cid, paraphrase, retrieval=shortlist_options).json()["bundle"]["verified_saves"] == []
+        fallback = _save_retrieve(client, cid, retrieval=shortlist_options).json()["bundle"]
         assert [r["memory_id"] for r in fallback["verified_saves"]] == [first["memory_id"]]
         assert fallback["verified_saves"][0]["matched_by"] == ["keyword"]
         assert fallback["recent"][0]["content"] == "Unrelated history"
@@ -1034,3 +1035,54 @@ def test_verified_saves_recheck_after_discovery_withdrawal(monkeypatch, postgres
         assert response.status_code == 200
         assert response.json()["bundle"]["verified_saves"] == []
         assert response.json()["bundle"]["recent"]
+
+
+@pytest.mark.parametrize("query,query_vector,min_score,matched_by", [
+    ("municipal parking permits", [-1.0, 0.0, 0.0], 0.25, []),
+    ("telescope", [-1.0, 0.0, 0.0], 0.25, ["keyword"]),
+    ("municipal parking permits", [0.6, 0.8, 0.0], 0.75, []),
+    ("telescope", [0.6, 0.8, 0.0], 0.75, ["keyword"]),
+    ("Maintain optical equipment before dawn", [1.0, 0.0, 0.0], 1.0, ["semantic"]),
+    ("Maintain optical equipment before dawn", [0.6, 0.8, 0.0], 0.25, ["semantic"]),
+])
+def test_verified_save_semantic_threshold_http(
+    monkeypatch, postgres_database, query, query_vector, min_score, matched_by,
+):
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        saved = _bridge_post(client, _bridge_request())
+        assert saved.status_code == 200
+        memory = saved.json()["memory"]
+        cid = _fresh_save_conversation(client)
+
+        async def controlled_query(model, texts):
+            embedder.calls.append((model, texts))
+            assert texts == [query]
+            return [query_vector]
+
+        monkeypatch.setattr(embedder, "embed_texts", controlled_query)
+        before = len(embedder.calls)
+        response = _save_retrieve(client, cid, query, retrieval={
+            "scope": "owner", "k": 2, "min_score": min_score,
+        })
+        assert response.status_code == 200
+        bundle = response.json()["bundle"]
+        assert len(embedder.calls) == before + 1
+        assert bundle["recent"][0]["content"] == "Unrelated history"
+        assert bundle["semantic"] == [] and bundle["artifact_refs"] == []
+        candidates = bundle["verified_saves"]
+        if not matched_by:
+            assert candidates == []
+        else:
+            assert len(candidates) == 1
+            candidate = candidates[0]
+            assert candidate["memory_id"] == memory["memory_id"]
+            assert candidate["summary"] == memory["summary"]
+            assert candidate["source_refs"] == memory["source_refs"]
+            assert candidate["matched_by"] == matched_by
+            if matched_by == ["keyword"]:
+                assert candidate["semantic_score"] is None
+            else:
+                assert candidate["semantic_score"] == pytest.approx(query_vector[0])
+                assert candidate["semantic_score"] >= min_score

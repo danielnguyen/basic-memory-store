@@ -852,7 +852,7 @@ async def retrieve_verified_saves(
                 mid = UUID(hit.memory_id)
             except (ValueError, TypeError, AttributeError):
                 continue
-            if math.isfinite(hit.score):
+            if math.isfinite(hit.score) and hit.score >= opts.min_score:
                 valid_hits[str(mid)] = hit
                 ids.append(mid)
         # Re-read even keyword candidates: neither an earlier fetch nor a vector is authority.
