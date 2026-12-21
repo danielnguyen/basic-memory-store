@@ -515,3 +515,245 @@ def test_summary_search_ranking_owner_lifecycle_and_safe_queries(monkeypatch, po
     with psycopg.connect(postgres_database) as conn:
         assert conn.execute("SELECT row_to_json(m) FROM memory_items m ORDER BY id").fetchall() == before
         assert conn.execute("SELECT count(*) FROM memory_events").fetchone() == events_before
+
+
+# Same wire shape as the pinned Node-RED #32 promotion Function; synthetic values only.
+def _bridge_request(request_id="githubmemory-123", issue_number=7):
+    return {
+        "request_id": request_id, "owner_id": "bridge-owner", "memory_type": "core",
+        "summary": "Clean the telescope every Tuesday",
+        "source_refs": [{"ref_type": "github_issue",
+                         "ref_id": f"danielnguyen/test-repo#{issue_number}",
+                         "support_kind": "explicit_user_request"}],
+        "explanation": {"source": "github_memory_ingest", "explicit_user_request": True},
+        "reinforce": False,
+    }
+
+
+def _bridge_post(client, payload, *, verified=True):
+    headers = {"X-API-Key": "testkey", "X-Request-ID": payload["request_id"]}
+    if verified:
+        headers["X-BMS-Memory-Bridge-Key"] = "b" * 48
+    return client.post("/v1/internal/memory/promote", headers=headers, json=payload)
+
+
+def _bridge_client(monkeypatch, dsn):
+    config = _settings()
+    config.memory_bridge_key, config.memory_bridge_owner_id = "b" * 48, "bridge-owner"
+    monkeypatch.setattr(main_module, "settings", config)
+    monkeypatch.setattr(main_module, "qdrant", FakeQdrant())
+    monkeypatch.setattr(main_module, "pg", PostgresStore(dsn))
+    return TestClient(main_module.app)
+
+
+def test_bridge_save_exact_version_readback_and_timezone(monkeypatch, postgres_database):
+    from services.memory_items import bridge_save_evidence
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        for copied_first, number in ((False, 7), (True, 8)):
+            payload = _bridge_request(f"githubmemory-{number + 100}", number)
+            if copied_first:
+                copy = _bridge_post(client, {**payload, "scores": {"salience_score": 0.8, "restricted": True},
+                                             "confidence": 0.7, "generation_trace_id": "synthetic-trace"},
+                                    verified=False).json()["memory"]
+                with psycopg.connect(postgres_database) as conn:
+                    assert conn.execute("SELECT count(*) FROM memory_events WHERE reason_json ? 'bridge_save'").fetchone()[0] == 1
+            admitted = _bridge_post(client, payload)
+            assert admitted.status_code == 200
+            memory = admitted.json()["memory"]
+            if copied_first:
+                assert memory == copy
+                assert admitted.json()["events_appended"] == ["promoted"]
+            mid = memory["memory_id"]
+            debug = client.get(f"/v1/internal/memory/{mid}/debug", params={"owner_id": "bridge-owner"},
+                               headers={"X-API-Key": "testkey"})
+            assert debug.status_code == 200
+            assert debug.json()["memory"] == memory
+            with psycopg.connect(postgres_database) as conn:
+                events = conn.execute("SELECT event_type, reason_json FROM memory_events WHERE memory_id = %s", (mid,)).fetchall()
+                proofs = [reason["bridge_save"] for kind, reason in events if kind == "promoted" and "bridge_save" in reason]
+                assert len(proofs) == 1
+                proof = proofs[0]
+                assert proof["request_id"] == payload["request_id"]
+                assert proof["source_ref"] == f"danielnguyen/test-repo#{number}"
+                assert proof["owner_id"] == "bridge-owner" and proof["memory_id"] == mid
+                assert payload["summary"] not in str(events)
+                for zone in ("UTC", "America/Toronto"):
+                    conn.execute("SELECT set_config('TimeZone', %s, true)", (zone,))
+                    row = conn.execute("""SELECT id, owner_id, memory_type, summary, source_refs_json, source_ref_hash,
+                        scores_json, promotion_state, status, supersedes_memory_id, superseded_by_memory_id,
+                        last_reinforced_at, expires_at, derivation_version, confidence, explanation_json,
+                        generation_trace_id, created_at, updated_at FROM memory_items WHERE id = %s""", (mid,)).fetchone()
+                    assert bridge_save_evidence(main_module.pg._memory_item_from_row(row), payload["request_id"]) == proof
+            retry = _bridge_post(client, payload)
+            assert retry.status_code == 200 and retry.json()["events_appended"] == []
+            assert retry.json()["memory"] == memory
+            for patch in ({"summary": "Clean the telescope every Wednesday"},
+                          {"source_refs": _bridge_request(issue_number=99)["source_refs"]}):
+                assert _bridge_post(client, {**payload, **patch}).status_code == 409
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 2
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 5
+    from psycopg.conninfo import make_conninfo
+    toronto = make_conninfo(postgres_database, options="-c timezone=America/Toronto")
+    with _bridge_client(monkeypatch, toronto) as client:
+        for number in (7, 8):
+            retry = _bridge_post(client, _bridge_request(f"githubmemory-{number + 100}", number))
+            assert retry.status_code == 200 and retry.json()["events_appended"] == []
+            assert retry.json()["memory"]["summary"] == "Clean the telescope every Tuesday"
+
+
+def test_bridge_concurrent_retry_conflict_and_cross_owner(monkeypatch, postgres_database):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _bridge_request()
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            responses = list(executor.map(lambda _: _bridge_post(client, payload), range(4)))
+        assert [r.status_code for r in responses] == [200] * 4
+        assert sum(r.json()["created"] for r in responses) == 1
+        assert len({r.json()["memory"]["memory_id"] for r in responses}) == 1
+        # Same request and source, different content: exactly one first delivery wins.
+        first = _bridge_request("githubmemory-456", 9)
+        second = {**first, "summary": "Clean the telescope every Wednesday"}
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            conflicting = list(executor.map(lambda p: _bridge_post(client, p), (first, second)))
+        assert sorted(r.status_code for r in conflicting) == [200, 409]
+        winner = next(r.json()["memory"] for r in conflicting if r.status_code == 200)
+        assert winner["summary"] in (first["summary"], second["summary"])
+        # An ordinary foreign owner's matching source/request cannot block or confer origin.
+        foreign = {**_bridge_request("githubmemory-789", 10), "owner_id": "other-owner"}
+        assert _bridge_post(client, foreign, verified=False).status_code == 200
+        assert _bridge_post(client, foreign).status_code == 403
+        assert _bridge_post(client, _bridge_request("githubmemory-789", 10)).status_code == 200
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 4
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 8
+            assert conn.execute("SELECT count(*) FROM memory_events WHERE owner_id = 'other-owner' AND reason_json ? 'bridge_save'").fetchone()[0] == 0
+
+
+def test_bridge_unverified_mutation_and_withdrawal_prevent_replay(monkeypatch, postgres_database):
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        for number, status in enumerate(("retracted", "expired", "superseded", "forgotten_or_demoted"), 20):
+            payload = _bridge_request(f"githubmemory-{number}", number)
+            mid = _bridge_post(client, payload).json()["memory"]["memory_id"]
+            replacement_id = None
+            if status == "superseded":
+                replacement_id = _promote(client, request_id="replacement", owner_id="bridge-owner",
+                                          ref_id="replacement")["memory_id"]
+            response = _transition(client, memory_id=mid, request_id=f"withdraw-{number}",
+                                   owner_id="bridge-owner", status=status, related_memory_id=replacement_id)
+            assert response.status_code == 200
+            assert _bridge_post(client, payload).status_code == 409
+            with psycopg.connect(postgres_database) as conn:
+                assert conn.execute("SELECT status FROM memory_items WHERE id = %s", (mid,)).fetchone()[0] == status
+        payload = _bridge_request("githubmemory-555", 55)
+        mid = _bridge_post(client, payload).json()["memory"]["memory_id"]
+        edited = _bridge_post(client, {**payload, "summary": "Clean the telescope every Wednesday"}, verified=False)
+        assert edited.status_code == 200 and edited.json()["memory"]["memory_id"] == mid
+        assert _bridge_post(client, payload).status_code == 409
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT summary FROM memory_items WHERE id = %s", (mid,)).fetchone()[0] == edited.json()["memory"]["summary"]
+        # Even restoring the old content through ordinary promotion cannot restore its admission.
+        assert _bridge_post(client, payload, verified=False).status_code == 200
+        assert _bridge_post(client, payload).status_code == 409
+        demoted = _bridge_request("githubmemory-556", 56)
+        mid = _bridge_post(client, demoted).json()["memory"]["memory_id"]
+        response = client.post(f"/v1/internal/memory/{mid}/decay",
+                               headers={"X-API-Key": "testkey", "X-Request-ID": "demote"},
+                               json={"request_id": "demote", "owner_id": "bridge-owner", "demote": True,
+                                     "decay_factor": 1.0, "reason": {"code": "lifecycle_review"}})
+        assert response.status_code == 200
+        assert _bridge_post(client, demoted).status_code == 409
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT promotion_state FROM memory_items WHERE id = %s", (mid,)).fetchone()[0] == "decayed"
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 7
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 21
+
+
+def test_bridge_legacy_withdrawn_copy_and_event_failure(monkeypatch, postgres_database):
+    import pytest
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        for number, patch in ((60, "candidate"), (61, "retracted"), (62, "expired")):
+            payload = _bridge_request(f"githubmemory-{number}", number)
+            mid = _bridge_post(client, payload, verified=False).json()["memory"]["memory_id"]
+            with psycopg.connect(postgres_database) as conn:
+                if patch == "candidate":
+                    conn.execute("UPDATE memory_items SET promotion_state = 'candidate' WHERE id = %s", (mid,))
+                elif patch == "expired":
+                    conn.execute("UPDATE memory_items SET expires_at = now() - interval '1 day' WHERE id = %s", (mid,))
+                else:
+                    conn.execute("UPDATE memory_items SET status = 'retracted' WHERE id = %s", (mid,))
+            assert _bridge_post(client, payload).status_code == 409
+        with psycopg.connect(postgres_database) as conn:
+            conn.execute("""CREATE FUNCTION fail_bridge_event() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF NEW.reason_json ? 'bridge_save' THEN RAISE EXCEPTION 'synthetic event failure';
+                END IF; RETURN NEW; END $$""")
+            conn.execute("CREATE TRIGGER fail_bridge_event BEFORE INSERT ON memory_events FOR EACH ROW EXECUTE FUNCTION fail_bridge_event()")
+        fresh = _bridge_request("githubmemory-700", 70)
+        copied = _bridge_request("githubmemory-710", 71)
+        _bridge_post(client, copied, verified=False)
+        for payload in (fresh, copied):
+            with pytest.raises(psycopg.errors.RaiseException, match="synthetic event failure"):
+                _bridge_post(client, payload)
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 4
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 8
+            assert conn.execute("SELECT count(*) FROM memory_events WHERE reason_json ? 'bridge_save'").fetchone()[0] == 0
+
+
+def test_bridge_forged_metadata_never_confers_origin(monkeypatch, postgres_database):
+    from functools import partial
+    from uuid import UUID
+    from services.memory_items import source_ref_hash
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _bridge_request()
+        forged = {"schema": "bms-bridge-save/v1", "request_id": payload["request_id"]}
+        untrusted = {**payload, "explanation": {**payload["explanation"], "bridge_save": forged}}
+        mid = _bridge_post(client, untrusted, verified=False).json()["memory"]["memory_id"]
+        reinforced = client.post(f"/v1/internal/memory/{mid}/reinforce",
+                                 headers={"X-API-Key": "testkey", "X-Request-ID": "forged-reinforce"},
+                                 json={"request_id": "forged-reinforce", "owner_id": "bridge-owner",
+                                       "reason": {"bridge_save": forged}})
+        assert reinforced.status_code == 200
+        # Exercise internal event writers too: arbitrary lifecycle metadata and decision reasons.
+        client.portal.call(partial(main_module.pg.append_memory_lifecycle_event,
+                                   memory_id=UUID(mid), owner_id="bridge-owner", event_type="promoted",
+                                   reason_json={"request_id": payload["request_id"], "bridge_save": forged}))
+        client.portal.call(partial(main_module.pg.record_memory_decision,
+                                   owner_id="bridge-owner", memory_type="core", summary=payload["summary"],
+                                   source_refs_json=payload["source_refs"], source_ref_hash="decision-fixture",
+                                   scores_json={}, promotion_state="candidate", status="active",
+                                   explanation_json={"bridge_save": forged}, request_id="forged-decision",
+                                   event_type="promoted", reason_json={"bridge_save": forged}))
+        client.portal.call(partial(main_module.pg.decay_memory_item,
+                                   memory_id=UUID(mid), owner_id="bridge-owner", decay_factor=0.1,
+                                   demote=False, request_id="forged-decay", reason_json={"bridge_save": forged}))
+        assert _bridge_post(client, payload).status_code == 409
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_events WHERE reason_json ? 'bridge_save'").fetchone()[0] == 0
+            assert conn.execute("SELECT explanation_json->'bridge_save' FROM memory_items WHERE id = %s", (mid,)).fetchone()[0] == forged
+            assert conn.execute("SELECT source_ref_hash FROM memory_items WHERE id = %s", (mid,)).fetchone()[0] == source_ref_hash(payload["source_refs"])
+
+
+def test_bridge_procedural_save_uses_existing_admission(monkeypatch, postgres_database):
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = {**_bridge_request(), "summary": "Run the telescope maintenance procedure every Saturday"}
+        evaluated = client.post("/v1/internal/memory/evaluate",
+                                headers={"X-API-Key": "testkey", "X-Request-ID": payload["request_id"]},
+                                json={"request_id": payload["request_id"], "owner_id": payload["owner_id"],
+                                      "persist_decision": False,
+                                      "candidate": {"summary": payload["summary"], "source_refs": payload["source_refs"],
+                                                    "explicit_instruction": True}})
+        assert evaluated.status_code == 200
+        assert evaluated.json()["decision"] == "promote"
+        assert evaluated.json()["target_memory_type"] == "procedural"
+        payload["memory_type"] = evaluated.json()["target_memory_type"]
+        saved = _bridge_post(client, payload)
+        assert saved.status_code == 200 and saved.json()["memory"]["memory_type"] == "procedural"
+        with psycopg.connect(postgres_database) as conn:
+            proof = conn.execute("SELECT reason_json->'bridge_save' FROM memory_events WHERE event_type = 'promoted'").fetchone()[0]
+            assert proof["memory_id"] == saved.json()["memory"]["memory_id"]
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 1

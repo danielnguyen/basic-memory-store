@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
 import logging
 import math
 import re
@@ -12,6 +14,9 @@ from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Security, Request, Response
 from fastapi.security.api_key import APIKeyHeader
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 
 from models import ConversationMessage, ConversationMessagesResponse, parse_message_cursor
@@ -277,6 +282,13 @@ app = FastAPI(
         "displayRequestDuration": True,
     },
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def private_memory_validation_error(request: Request, exc: RequestValidationError):
+    if request.method == "POST" and request.url.path == "/v1/internal/memory/promote":
+        return JSONResponse(status_code=422, content={"detail": "Invalid promotion request"})
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.post(
@@ -1889,8 +1901,62 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
         except ValueError:
             raise HTTPException(status_code=400, detail="supersedes_memory_id must be a UUID")
 
+    bridge_headers = request.headers.getlist("x-bms-memory-bridge-key")
+    verified_bridge = False
+    if bridge_headers:
+        def unique_members(pairs):
+            result = {}
+            for name, value in pairs:
+                if name in result:
+                    raise ValueError("Duplicate JSON member")
+                result[name] = value
+            return result
+
+        try:
+            bridge_payload = json.loads(await request.body(), object_pairs_hook=unique_members)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=403, detail="Invalid bridge promotion") from None
+        configured_key = getattr(settings, "memory_bridge_key", "")
+        configured_owner = getattr(settings, "memory_bridge_owner_id", "")
+        shared_key = settings.memory_api_key
+        if (len(bridge_headers) != 1 or len(request.headers.getlist("x-api-key")) != 1
+                or len(request.headers.getlist("x-request-id")) != 1
+                or request.headers.get("x-request-id") != request_id
+                or not isinstance(bridge_payload, dict)
+                or set(bridge_payload) != {"request_id", "owner_id", "memory_type", "summary", "source_refs", "explanation", "reinforce"}
+                or bridge_payload.get("explanation") != {"source": "github_memory_ingest", "explicit_user_request": True}
+                or bridge_payload["explanation"].get("explicit_user_request") is not True
+                or bridge_payload.get("reinforce") is not False
+                or not isinstance(bridge_payload.get("source_refs"), list)
+                or any(not isinstance(ref, dict) or set(ref) != {"ref_type", "ref_id", "support_kind"}
+                       for ref in bridge_payload["source_refs"])
+                or not isinstance(configured_key, str) or not isinstance(configured_owner, str)
+                or not configured_key or not configured_owner.strip()
+                or configured_owner != configured_owner.strip() or len(configured_owner) > 160
+                or not re.fullmatch(r"[!-~]{32,256}", configured_key)
+                or not bridge_headers[0].isascii()
+                or configured_key == shared_key or not hmac.compare_digest(bridge_headers[0], configured_key)
+                or body.owner_id != configured_owner or body.owner_id != body.owner_id.strip()
+                or not re.fullmatch(r"githubmemory-[1-9][0-9]*", request_id)
+                or bridge_payload["source_refs"] != normalized_refs
+                or len(normalized_refs) != 1 or not re.fullmatch(
+                    r"danielnguyen/test-repo#[1-9][0-9]*", normalized_refs[0].get("ref_id", ""))
+                or normalized_refs[0].get("ref_type") != "github_issue"
+                or normalized_refs[0].get("support_kind") != "explicit_user_request"
+                or set(normalized_refs[0]) != {"ref_type", "ref_id", "support_kind"}
+                or body.reinforce or body.supersedes_memory_id is not None
+                or body.summary != body.summary.strip()):
+            raise HTTPException(status_code=403, detail="Invalid bridge promotion")
+        evaluation = evaluate_promotion_candidate({
+            "summary": body.summary, "source_refs": normalized_refs, "explicit_instruction": True,
+        })
+        if evaluation["decision"] != "promote" or evaluation["target_memory_type"] != body.memory_type:
+            raise HTTPException(status_code=403, detail="Invalid bridge promotion")
+        verified_bridge = True
+
     try:
         result = await pg.promote_memory_item(
+            **({"verified_bridge": True} if verified_bridge else {}),
             owner_id=body.owner_id,
             memory_type=body.memory_type,
             summary=body.summary,

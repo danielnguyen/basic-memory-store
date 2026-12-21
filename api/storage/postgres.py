@@ -24,6 +24,7 @@ from services.acquisition_history import (
     evaluate_support_records,
 )
 from services.derivation_versions import EPISODE_DERIVATION_VERSION, MEMORY_ITEM_DERIVATION_VERSION
+from services.memory_items import bridge_save_evidence
 from services.memory_lifecycle import bounded_transition_reason
 
 
@@ -3564,6 +3565,7 @@ class PostgresStore:
         reinforce: bool,
         supersedes_memory_id: UUID | None,
         derivation_version: str = MEMORY_ITEM_DERIVATION_VERSION,
+        verified_bridge: bool = False,
     ) -> dict[str, Any]:
         select_cols = """
             id, owner_id, memory_type, summary, source_refs_json, source_ref_hash,
@@ -3587,6 +3589,73 @@ class PostgresStore:
 
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
+                # Request and source locks cover fresh rows as well as existing items.
+                if verified_bridge:
+                    await cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));",
+                                      ("bridge-request:" + owner_id + ":" + request_id,))
+                await cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));",
+                                  ("memory-source:" + owner_id + ":" + source_ref_hash,))
+                if verified_bridge:
+                    await cur.execute(
+                        """SELECT memory_id, reason_json->'bridge_save'
+                           FROM memory_events WHERE owner_id = %s AND event_type = 'promoted'
+                             AND reason_json->>'request_id' = %s
+                             AND reason_json ? 'bridge_save';""",
+                        (owner_id, request_id),
+                    )
+                    admissions = await cur.fetchall()
+                    if admissions:
+                        if len(admissions) != 1:
+                            raise ValueError("Conflicting bridge request")
+                        admitted_id, evidence = admissions[0]
+                        await cur.execute(
+                            f"SELECT {select_cols} FROM memory_items WHERE id = %s AND owner_id = %s FOR UPDATE;",
+                            (admitted_id, owner_id),
+                        )
+                        row = await cur.fetchone()
+                        current = self._memory_item_from_row(row) if row else None
+                        if (current is None or current["status"] != "active"
+                                or current["promotion_state"] != "promoted"
+                                or current["expires_at"] is not None
+                                or current["summary"] != summary or current["memory_type"] != memory_type
+                                or current["source_refs_json"] != source_refs_json
+                                or evidence != bridge_save_evidence(current, request_id)):
+                            raise ValueError("Conflicting bridge request")
+                        return {"memory": current, "created": False, "updated": False,
+                                "reinforced": False, "superseded": False, "events_appended": []}
+                    # Include withdrawn and legacy records: a retry must never recreate them.
+                    await cur.execute(
+                        f"SELECT {select_cols} FROM memory_items WHERE owner_id = %s AND source_ref_hash = %s FOR UPDATE;",
+                        (owner_id, source_ref_hash),
+                    )
+                    rows = await cur.fetchall()
+                    if rows:
+                        if len(rows) != 1:
+                            raise ValueError("Conflicting bridge request")
+                        row = rows[0]
+                        current = self._memory_item_from_row(row)
+                        await cur.execute(
+                            """SELECT 1 FROM memory_events WHERE memory_id = %s AND owner_id = %s
+                               AND event_type = 'promoted' AND reason_json ? 'bridge_save';""",
+                            (row[0], owner_id),
+                        )
+                        if (await cur.fetchone() is not None or current["status"] != "active"
+                                or current["promotion_state"] != "promoted"
+                                or current["expires_at"] is not None
+                                or current["supersedes_memory_id"] is not None
+                                or current["superseded_by_memory_id"] is not None
+                                or current["summary"] != summary or current["memory_type"] != memory_type
+                                or current["source_refs_json"] != source_refs_json
+                                or current["explanation_json"] != explanation_json):
+                            raise ValueError("Conflicting bridge request")
+                        await cur.execute(
+                            """INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
+                               VALUES (%s, %s, 'promoted', %s::jsonb);""",
+                            (row[0], owner_id, Json({"request_id": request_id,
+                             "bridge_save": bridge_save_evidence(current, request_id)})),
+                        )
+                        return {"memory": current, "created": False, "updated": False,
+                                "reinforced": False, "superseded": False, "events_appended": ["promoted"]}
                 if supersedes_memory_id is not None:
                     new_id = uuid4()
                     await cur.execute(
@@ -3730,7 +3799,11 @@ class PostgresStore:
                             INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
                             VALUES (%s, %s, %s, %s::jsonb);
                             """,
-                            (memory_id, owner_id, event_type, Json({"request_id": request_id})),
+                            (memory_id, owner_id, event_type, Json({
+                                "request_id": request_id,
+                                **({"bridge_save": bridge_save_evidence(self._memory_item_from_row(row), request_id)}
+                                   if verified_bridge and event_type == "promoted" else {}),
+                            })),
                         )
                         events_appended.append(event_type)
                     if reinforce:
@@ -3886,7 +3959,7 @@ class PostgresStore:
                         memory_id,
                         owner_id,
                         event_type,
-                        Json({**reason_json, "request_id": request_id}),
+                        Json({**{k: v for k, v in reason_json.items() if k != "bridge_save"}, "request_id": request_id}),
                     ),
                 )
         return await self.get_memory_debug(memory_id, owner_id)
@@ -3939,7 +4012,7 @@ class PostgresStore:
                     INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
                     VALUES (%s, %s, 'reinforced', %s::jsonb);
                     """,
-                    (memory_id, owner_id, Json({**reason_json, "request_id": request_id})),
+                    (memory_id, owner_id, Json({**{k: v for k, v in reason_json.items() if k != "bridge_save"}, "request_id": request_id})),
                 )
         return self._memory_item_from_row(updated_row)
 
@@ -4003,7 +4076,7 @@ class PostgresStore:
                         owner_id,
                         Json(
                             {
-                                **reason_json,
+                                **{k: v for k, v in reason_json.items() if k != "bridge_save"},
                                 "request_id": request_id,
                                 "previous_salience_score": previous_salience,
                                 "new_salience_score": new_salience,
@@ -4315,7 +4388,7 @@ class PostgresStore:
                         INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
                         VALUES (%s, %s, %s, %s::jsonb);
                         """,
-                        (memory_id, owner_id, event_type, Json(reason_json)),
+                        (memory_id, owner_id, event_type, Json({k: v for k, v in reason_json.items() if k != "bridge_save"})),
                     )
         return await self.get_memory_debug(memory_id, owner_id)
 

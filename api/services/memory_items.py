@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from typing import Any
@@ -80,4 +81,33 @@ def shape_memory_event(row: dict[str, Any]) -> dict[str, Any]:
         "event_type": row["event_type"],
         "reason": row.get("reason_json") or {},
         "created_at": row["created_at"],
+    }
+
+
+def bridge_save_evidence(row: dict[str, Any], request_id: str) -> dict[str, Any]:
+    """Bind a server admission to the stored version, independent of session timezone."""
+    fields = (
+        "memory_id", "owner_id", "memory_type", "summary", "source_refs_json",
+        "source_ref_hash", "scores_json", "promotion_state", "status",
+        "supersedes_memory_id", "superseded_by_memory_id", "derivation_version",
+        "confidence", "explanation_json", "generation_trace_id",
+    )
+    version = {field: row.get(field) for field in fields}
+    for field in ("created_at", "updated_at", "last_reinforced_at", "expires_at"):
+        value = row.get(field)
+        version[field] = (
+            datetime.fromisoformat(str(value)).astimezone(timezone.utc).isoformat()
+            if value is not None else None
+        )
+    return {
+        "schema": "bms-bridge-save/v1",
+        "memory_id": row["memory_id"],
+        "owner_id": row["owner_id"],
+        "request_id": request_id,
+        "source_ref": row["source_refs_json"][0]["ref_id"],
+        "content_digest": sha256(_compact_json({
+            "summary": row["summary"], "memory_type": row["memory_type"],
+            "source_refs": row["source_refs_json"],
+        }).encode("utf-8")).hexdigest(),
+        "version_digest": sha256(_compact_json(version).encode("utf-8")).hexdigest(),
     }
