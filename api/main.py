@@ -1342,13 +1342,13 @@ async def retrieve_tiered_v2(conversation_id: str, body: RetrieveBundleRequest, 
     except ValueError:
         raise HTTPException(status_code=400, detail="conversation_id must be a UUID")
 
-    convo = await pg.get_conversation(cid)
-    if convo is None or convo.get("owner_id") != body.owner_id:
-        raise HTTPException(status_code=404, detail="conversation_id not found")
-
     opts = body.retrieval or RetrievalOptions(k=settings.retrieval_k, min_score=0.25, scope="conversation")
     include_artifacts = True if body.include_artifacts is None else body.include_artifacts
+    convo = None
     try:
+        convo = await pg.get_conversation(cid)
+        if convo is None or convo.get("owner_id") != body.owner_id:
+            raise HTTPException(status_code=404, detail="conversation_id not found")
         payload = await build_retrieval_response_payload(
             pg=pg,
             qdrant=qdrant,
@@ -1365,6 +1365,8 @@ async def retrieve_tiered_v2(conversation_id: str, body: RetrieveBundleRequest, 
             blocked_memory_domains=body.blocked_memory_domains,
             containment_policy=body.containment_policy,
         )
+    except HTTPException:
+        raise
     except Exception:
         diagnostics = doctrine_diagnostics_for_bundle(
             request_id=body.request_id,
@@ -1381,7 +1383,7 @@ async def retrieve_tiered_v2(conversation_id: str, body: RetrieveBundleRequest, 
                         "request_id": body.request_id,
                         "conversation_id": cid,
                         "owner_id": body.owner_id,
-                        "client_id": convo.get("client_id"),
+                        "client_id": (convo or {}).get("client_id"),
                         "surface": "bms-retrieval",
                         "profile": {},
                         "retrieval": diagnostics,

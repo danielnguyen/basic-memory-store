@@ -251,6 +251,77 @@ Qdrant vectors can be rebuilt from stored messages with
 [`api/tools/reindex.py`](../api/tools/reindex.py); rebuilding may require the
 configured embedding service.
 
+### Recent turns without search
+
+An authenticated caller can opt in to `mode: "recent_only"` on the same v2
+route. Send the normal `X-API-Key` and matching `X-Request-ID` header/body.
+For example, with synthetic owner and conversation data:
+
+```http
+POST /v2/conversations/550e8400-e29b-41d4-a716-446655440001/retrieve
+X-API-Key: <configured service key>
+X-Request-ID: current-followup
+Content-Type: application/json
+
+{
+  "request_id": "current-followup",
+  "owner_id": "example-owner",
+  "query": "What about that?",
+  "mode": "recent_only",
+  "retrieval": {"scope": "conversation"}
+}
+```
+
+The response keeps the existing `RetrieveBundleResponse` shape. A synthetic
+response excerpt shows the fields the caller uses:
+
+```json
+{
+  "request_id": "current-followup",
+  "conversation_id": "550e8400-e29b-41d4-a716-446655440001",
+  "bundle": {
+    "recent": [{
+      "message_id": "550e8400-e29b-41d4-a716-446655440002",
+      "owner_id": "example-owner",
+      "conversation_id": "550e8400-e29b-41d4-a716-446655440001",
+      "role": "assistant",
+      "content": "The current explanation.",
+      "speaker_profile_ref": "example-owner:data:1",
+      "created_at": "2026-12-23T00:00:00+00:00",
+      "source_ref": {"ref_type": "message", "ref_id": "550e8400-e29b-41d4-a716-446655440002"},
+      "policy_metadata": {"memory_domains": ["technical"], "sensitivity": "low"}
+    }],
+    "semantic": [],
+    "artifact_refs": [],
+    "verified_saves": []
+  },
+  "diagnostics": {"mode": "recent_only", "status": "ok", "fallback_to_raw": false}
+}
+```
+
+Pass the same applicable containment policy or legacy domain filters as for
+ordinary retrieval. Required policy metadata is checked before the recent limit
+in PostgreSQL and validated again before disclosure. The response retains policy,
+source, freshness and saved speaker fields; attribution is never inferred.
+The window is the existing configured `recent_turns` (default 10), in its existing
+oldest-to-newest order. `retrieval.k`, score, recency-ranking and time-window
+options do not alter that recent window. Text follows the existing recent path
+without new truncation or persistence. An empty eligible window is HTTP 200 with
+`recent: []`; storage failures are sanitized HTTP 503 failures.
+
+Scope must be `conversation` or omitted; client/owner scope is rejected with
+HTTP 422. Conversation lookup still requires the exact owner. The mode always
+returns empty search lists, including when `include_artifacts` is true. Query
+text is required for contract compatibility but does not trigger embedding,
+ranked search, verified-save discovery, artifact lookup, inference or fallback.
+Diagnostics report vector and artifact retrieval as `not_requested` and contain
+no query or message bodies. Freshness lookup is limited to the returned source
+references; it does not discover other saved memories.
+
+Omitting `mode` retains augmented retrieval. Existing `raw`, `compare` and
+explicit owner search keep their behavior. `retrieval.retrieval_mode: "recent"`
+remains a search-ranking option and does not select this search-free contract.
+
 ## Artifacts
 
 The artifact lifecycle separates durable metadata from client-to-object-store

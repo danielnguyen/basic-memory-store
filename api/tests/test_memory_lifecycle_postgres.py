@@ -1086,3 +1086,124 @@ def test_verified_save_semantic_threshold_http(
             else:
                 assert candidate["semantic_score"] == pytest.approx(query_vector[0])
                 assert candidate["semantic_score"] >= min_score
+
+
+def test_recent_only_http_matches_canonical_window_without_search(monkeypatch, postgres_database):
+    from functools import partial
+    from unittest.mock import AsyncMock
+
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        config = main_module.settings
+        config.retrieval_k, config.recent_turns, config.enable_trace_storage = 8, 3, True
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        saved = _bridge_post(client, _bridge_request()).json()["memory"]
+        cid = client.portal.call(main_module.pg.create_conversation, "bridge-owner", "current-client")
+        other = client.portal.call(main_module.pg.create_conversation, "bridge-owner", "other-client")
+        empty = client.portal.call(main_module.pg.create_conversation, "bridge-owner", "empty-client")
+        mids = []
+        for index, (role, content, speaker) in enumerate([
+            ("user", "EARLIER_CANARY telescope", None),
+            ("assistant", "Older answer", "bridge-owner:data:1"),
+            ("user", "Could you explain that?", None),
+            ("assistant", "Current Data answer", "bridge-owner:data:1"),
+            ("assistant", "Current Mavis answer", "bridge-owner:mavis:2"),
+        ]):
+            mid = client.portal.call(partial(
+                main_module.pg.add_message, cid, "bridge-owner", role, content,
+                metadata={"speaker_profile_ref": speaker, "private_extra": "PRIVATE_CANARY"},
+                policy_metadata={"memory_domains": ["technical"], "sensitivity": "low"},
+            ))
+            mids.append(mid)
+            with psycopg.connect(postgres_database) as conn:
+                conn.execute("UPDATE messages SET created_at = '2026-01-01'::timestamptz + %s * interval '1 second' WHERE id = %s",
+                             (index, mid))
+        client.portal.call(main_module.pg.add_message, other, "bridge-owner", "user", "OTHER_THREAD_CANARY")
+        aid = uuid4()
+        with psycopg.connect(postgres_database) as conn:
+            conn.execute("""INSERT INTO artifacts (id, owner_id, conversation_id, mime, size, object_uri, filename)
+                            VALUES (%s, 'bridge-owner', %s, 'text/plain', 1, 'synthetic://fixture', 'ARTIFACT_CANARY')""",
+                         (aid, cid))
+        # Index an earlier message: normal explicit owner search must still find it.
+        client.portal.call(partial(vectors.upsert_message_vector, message_id=mids[0], conversation_id=cid,
+                                  owner_id="bridge-owner", role="user", content="EARLIER_CANARY telescope",
+                                  client_id="current-client"))
+        baseline = _save_retrieve(client, cid).json()["bundle"]["recent"]
+        for mode in ("augmented", "raw", "compare"):
+            result = _save_retrieve(client, cid, mode=mode)
+            assert result.status_code == 200, result.text
+            bundle = result.json()["bundle"]
+            assert str(mids[0]) in {row["message_id"] for row in bundle["semantic"]}
+            assert bool(bundle["verified_saves"]) is (mode != "raw")
+
+        forbidden = []
+        for target, names in (
+            (vectors, ("embed_query", "search", "search_artifact_chunks", "search_verified_saves")),
+            (main_module.pg, ("get_verified_save_candidates", "get_message_snippets_by_ids",
+                              "get_derived_text_snippets_by_ids", "get_conversation_messages")),
+        ):
+            for name in names:
+                fake = AsyncMock(side_effect=RuntimeError("synthetic unavailable search"))
+                monkeypatch.setattr(target, name, fake)
+                forbidden.append(fake)
+        before = len(embedder.calls)
+        response = _save_retrieve(client, cid, "Search earlier telescope saves", mode="recent_only",
+                                  retrieval={"scope": "conversation", "k": 1})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["bundle"]["recent"] == baseline
+        assert [row["message_id"] for row in baseline] == [str(mid) for mid in mids[-3:]]
+        assert [row["speaker_profile_ref"] for row in baseline] == [None, "bridge-owner:data:1", "bridge-owner:mavis:2"]
+        assert all(row["policy_metadata"]["memory_domains"] == ["technical"] for row in baseline)
+        assert body["bundle"]["semantic"] == body["bundle"]["verified_saves"] == body["bundle"]["artifact_refs"] == []
+        trace = client.portal.call(main_module.pg.get_trace_by_request_id, "retrieve-saves")
+        for canary in ("EARLIER_CANARY", "OTHER_THREAD_CANARY", "ARTIFACT_CANARY", "PRIVATE_CANARY", saved["summary"]):
+            assert canary not in response.text
+            assert canary not in str(trace)
+        assert len(embedder.calls) == before
+        empty_result = _save_retrieve(client, empty, mode="recent_only", retrieval={"scope": "conversation"})
+        assert empty_result.status_code == 200
+        assert empty_result.json()["bundle"]["recent"] == []
+        for fake in forbidden:
+            fake.assert_not_called()
+    vectors.client.close()
+
+
+def test_recent_only_postgres_policy_before_limit_and_publication(monkeypatch, postgres_database):
+    from psycopg.types.json import Jsonb
+    from test_retrieve_bundle_mvp import _mandatory_policy, _record_policy
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        config = main_module.settings
+        config.retrieval_k, config.recent_turns = 8, 2
+        cid = client.portal.call(main_module.pg.create_conversation, "bridge-owner", "policy-client")
+        wid = uuid4()
+        with psycopg.connect(postgres_database) as conn:
+            conn.execute("""INSERT INTO work_items (work_id, owner_id, conversation_id, request_id, surface)
+                            VALUES (%s, 'bridge-owner', %s, 'unpublished', 'test')""", (wid, cid))
+            cases = [
+                ("eligible-one", "bridge-owner", _record_policy(entity_ids=["friend"]), None),
+                ("eligible-two", "bridge-owner", _record_policy(entity_ids=["friend"]), None),
+                ("BLOCKED_DOMAIN", "bridge-owner", _record_policy(domains=["finance"], entity_ids=["friend"]), None),
+                ("MISSING_POLICY", "bridge-owner", None, None),
+                ("RESTRICTED", "bridge-owner", _record_policy(sensitivity="restricted", entity_ids=["friend"]), None),
+                ("WRONG_RELATIONSHIP", "bridge-owner", _record_policy(entity_ids=["stranger"]), None),
+                ("FOREIGN_OWNER", "foreign-owner", _record_policy(entity_ids=["friend"]), None),
+                ("UNPUBLISHED", "bridge-owner", _record_policy(entity_ids=["friend"]), wid),
+            ]
+            for index, (text, owner, policy, work) in enumerate(cases):
+                conn.execute("""INSERT INTO messages (conversation_id, owner_id, role, content, policy_metadata, work_id, created_at)
+                                VALUES (%s, %s, 'assistant', %s, %s, %s, '2026-01-01'::timestamptz + %s * interval '1 second')""",
+                             (cid, owner, text, Jsonb(policy) if policy else None, work, index))
+        policy = _mandatory_policy(blocked=["finance"], relationship={
+            "applied": True, "entity_ids": ["friend"], "relationship_ids": [], "relationship_scopes": [],
+        })
+        response = _save_retrieve(client, cid, mode="recent_only", retrieval={"scope": "conversation"},
+                                  containment_policy=policy)
+        assert response.status_code == 200, response.text
+        assert [row["content"] for row in response.json()["bundle"]["recent"]] == ["eligible-one", "eligible-two"]
+        for text, _, _, _ in cases[2:]:
+            assert text not in response.text
+        denied = _save_retrieve(client, cid, mode="recent_only", retrieval={"scope": "conversation"},
+                                containment_policy=_mandatory_policy(domains=[]))
+        assert denied.status_code == 200 and denied.json()["bundle"]["recent"] == []

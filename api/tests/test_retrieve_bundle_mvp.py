@@ -2421,3 +2421,177 @@ async def test_tool_evidence_projection_is_bounded_recent_and_policy_filtered(
     assert bundle["observed_metadata"]["has_code_like_content"] is False
     if expected:
         assert bundle["observed_metadata"]["estimated_chars"] >= len(expected)
+
+
+@pytest.fixture
+def recent_only_dependencies(monkeypatch):
+    from unittest.mock import AsyncMock
+    import services.retrieval as retrieval_service
+
+    pg = FakePG()
+    rows = [{
+        "message_id": str(uuid.uuid4()), "conversation_id": None,
+        "role": "assistant", "content": "Synthetic current reply",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "metadata": {"speaker_profile_ref": "owner:data:1", "private_extra": "PRIVATE_METADATA"},
+        "policy_metadata": _record_policy(),
+    }]
+
+    async def recent(*, conversation_id, limit, owner_id, policy_filter=None):
+        assert owner_id == "owner"
+        return [{**row, "conversation_id": row["conversation_id"] or str(conversation_id)} for row in rows]
+
+    pg.get_recent_message_items = AsyncMock(side_effect=recent)
+    forbidden = []
+    qdrant = FakeQdrant()
+    for target, names in (
+        (pg, ("get_message_snippets_by_ids", "get_derived_text_snippets_by_ids",
+              "get_verified_save_candidates", "get_conversation_messages")),
+        (qdrant, ("embed_query", "search", "search_artifact_chunks", "search_verified_saves")),
+        (retrieval_service, ("retrieve_ranked_messages", "retrieve_verified_saves")),
+    ):
+        for name in names:
+            fake = AsyncMock(side_effect=RuntimeError("synthetic search outage"))
+            monkeypatch.setattr(target, name, fake, raising=False)
+            forbidden.append(fake)
+    monkeypatch.setattr(main_module, "pg", pg)
+    monkeypatch.setattr(main_module, "qdrant", qdrant)
+    monkeypatch.setattr(main_module, "settings", types.SimpleNamespace(
+        memory_api_key="testkey", require_request_id=True,
+        enforce_request_id_header_body_match=True, retrieval_k=8,
+        recent_turns=10, enable_trace_storage=True,
+    ))
+    yield pg, rows
+    for fake in forbidden:
+        fake.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["What about that?", "Search every earlier chat and saved telescope fact"])
+async def test_recent_only_http_skips_all_search_work(recent_only_dependencies, query):
+    pg, rows = recent_only_dependencies
+    response = await _post_retrieve_bundle(
+        conversation_id=str(uuid.uuid4()), request_id="recent-only",
+        body={"request_id": "recent-only", "owner_id": "owner", "query": query,
+              "mode": "recent_only", "include_artifacts": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    bundle = body["bundle"]
+    assert bundle["recent"][0]["content"] == rows[0]["content"]
+    assert bundle["recent"][0]["speaker_profile_ref"] == "owner:data:1"
+    assert bundle["recent"][0]["source_ref"]["ref_id"] == rows[0]["message_id"]
+    assert bundle["semantic"] == bundle["artifact_refs"] == bundle["verified_saves"] == []
+    assert body["diagnostics"]["mode"] == "recent_only"
+    assert body["diagnostics"]["fallback_to_raw"] is False
+    assert body["diagnostics"]["validation"]["vector_retrieval_status"] == "not_requested"
+    trace = pg.traces["recent-only"]["retrieval"]
+    assert trace == body["diagnostics"]
+    assert rows[0]["content"] not in str(trace)
+    assert query not in str(trace)
+    assert "PRIVATE_METADATA" not in response.text
+    pg.get_recent_message_items.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy,expected", [
+    (None, False), ({"memory_domains": ["technical"], "sensitivity": "restricted"}, False),
+    ({"memory_domains": ["finance"], "sensitivity": "low"}, False),
+    ({"memory_domains": ["technical"], "sensitivity": "low", "entity_ids": "bad"}, False),
+    (_record_policy(), True),
+])
+async def test_recent_only_mandatory_post_fetch_validation(recent_only_dependencies, policy, expected):
+    _, rows = recent_only_dependencies
+    rows[0]["policy_metadata"] = policy
+    response = await _post_retrieve_bundle(
+        conversation_id=str(uuid.uuid4()), request_id="policy",
+        body={"request_id": "policy", "owner_id": "owner", "query": "continue",
+              "mode": "recent_only", "containment_policy": _mandatory_policy()},
+    )
+    assert response.status_code == 200
+    assert bool(response.json()["bundle"]["recent"]) is expected
+    if not expected:
+        assert rows[0]["content"] not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["empty", "recent", "conversation", "freshness", "wrong_thread"])
+async def test_recent_only_empty_and_failed_reads_are_distinct(recent_only_dependencies, monkeypatch, failure):
+    from unittest.mock import AsyncMock
+
+    pg, rows = recent_only_dependencies
+    if failure == "empty":
+        rows.clear()
+    elif failure == "wrong_thread":
+        rows[0]["conversation_id"] = str(uuid.uuid4())
+    else:
+        method = {"recent": "get_recent_message_items", "conversation": "get_conversation",
+                  "freshness": "get_memory_items_for_source_refs"}[failure]
+        monkeypatch.setattr(pg, method, AsyncMock(side_effect=RuntimeError("PRIVATE_FAILURE")))
+    response = await _post_retrieve_bundle(
+        conversation_id=str(uuid.uuid4()), request_id="failed-read",
+        body={"request_id": "failed-read", "owner_id": "owner", "query": "follow up",
+              "mode": "recent_only"},
+    )
+    assert response.status_code == (200 if failure == "empty" else 503)
+    assert "PRIVATE_FAILURE" not in response.text
+    if failure == "empty":
+        assert response.json()["bundle"]["recent"] == []
+    else:
+        assert pg.traces["failed-read"]["status"] == "failed"
+        assert rows[0]["content"] not in str(pg.traces["failed-read"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,status", [
+    ("auth", 401), ("binding", 400), ("owner", 404), ("missing", 404),
+    ("uuid", 400), ("client", 422), ("owner_scope", 422),
+    ("mode", 422), ("query", 422), ("policy", 422),
+])
+async def test_recent_only_request_negatives(recent_only_dependencies, monkeypatch, case, status):
+    from unittest.mock import AsyncMock
+
+    pg, _ = recent_only_dependencies
+    body = {"request_id": "negative", "owner_id": "owner", "query": "continue", "mode": "recent_only"}
+    cid = str(uuid.uuid4())
+    headers = {"X-API-Key": "testkey", "X-Request-ID": "negative"}
+    if case == "auth":
+        headers.pop("X-API-Key")
+    elif case == "binding":
+        headers["X-Request-ID"] = "different"
+    elif case == "owner":
+        body["owner_id"] = "foreign"
+    elif case == "missing":
+        monkeypatch.setattr(pg, "get_conversation", AsyncMock(return_value=None))
+    elif case == "uuid":
+        cid = "invalid"
+    elif case in {"client", "owner_scope"}:
+        body["retrieval"] = {"scope": "client" if case == "client" else "owner"}
+    elif case == "mode":
+        body["mode"] = "unknown"
+    elif case == "query":
+        del body["query"]
+    elif case == "policy":
+        body["containment_policy"] = {"enforcement_mode": "optional"}
+    async with main_module.app.router.lifespan_context(main_module.app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_module.app), base_url="http://test") as client:
+            response = await client.post(f"/v2/conversations/{cid}/retrieve", headers=headers, json=body)
+    assert response.status_code == status, response.text
+    pg.get_recent_message_items.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters", [
+    {"allowed_memory_domains": ["personal"]},
+    {"blocked_memory_domains": ["technical"]},
+])
+async def test_recent_only_preserves_legacy_domain_limits(recent_only_dependencies, filters):
+    _, rows = recent_only_dependencies
+    response = await _post_retrieve_bundle(
+        conversation_id=str(uuid.uuid4()), request_id="legacy-domains",
+        body={"request_id": "legacy-domains", "owner_id": "owner", "query": "continue",
+              "mode": "recent_only", **filters},
+    )
+    assert response.status_code == 200
+    assert response.json()["bundle"]["recent"] == []
+    assert rows[0]["content"] not in response.text
