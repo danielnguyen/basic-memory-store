@@ -905,12 +905,15 @@ async def build_retrieval_bundle(
     opts: RetrievalOptions,
     include_artifacts: bool = True,
     include_verified_saves: bool = True,
+    recent_only: bool = False,
     allowed_memory_domains: list[str] | None = None,
     blocked_memory_domains: list[str] | None = None,
     containment_policy: RetrievalContainmentPolicy | None = None,
 ) -> RetrievalBundle:
+    if recent_only and opts.scope != "conversation":
+        raise ValueError("recent_only requires conversation scope")
     vector_kwargs: dict[str, Any] = {}
-    if hasattr(qdrant, "embed_query"):
+    if not recent_only and hasattr(qdrant, "embed_query"):
         try:
             vector_kwargs["query_vector"] = await qdrant.embed_query(query)
         except Exception:
@@ -919,7 +922,7 @@ async def build_retrieval_bundle(
     verified_saves = []
     # Saves have no stored client/conversation/domain/sensitivity metadata. Missing
     # metadata cannot grant permission under any requested restriction.
-    if (include_verified_saves and opts.scope == "owner" and containment_policy is None
+    if (not recent_only and include_verified_saves and opts.scope == "owner" and containment_policy is None
             and allowed_memory_domains is None and not blocked_memory_domains):
         verified_saves = await retrieve_verified_saves(
             pg=pg, qdrant=qdrant, owner_id=owner_id, query=query, opts=opts,
@@ -928,23 +931,39 @@ async def build_retrieval_bundle(
     policy_debug = _mandatory_debug_state(containment_policy)
     message_policy_filter = _containment_filter(containment_policy, artifact=False)
     artifact_policy_filter = _containment_filter(containment_policy, artifact=True)
-    message_results = await retrieve_ranked_messages(
-        pg=pg,
-        qdrant=qdrant,
-        settings=settings,
-        owner_id=owner_id,
-        query=query,
-        opts=opts,
-        conversation_id=conversation_id,
-        client_id=client_id,
-        context="retrieve_bundle",
-        policy_filter=message_policy_filter,
-        policy_debug=policy_debug,
-        vector_kwargs=vector_kwargs,
-    )
+    if recent_only:
+        message_results = {
+            "ranked_semantic": [],
+            "retrieval_debug": {
+                "time_window": opts.time_window,
+                "retrieval_mode": opts.retrieval_mode,
+                "semantic_candidates": 0,
+                "semantic_ranked": 0,
+                "vector_status": "not_requested",
+                "semantic_invalid_hit_ids": 0,
+                "semantic_missing_source_count": 0,
+                "fallback_to_raw_reasons": [],
+                "mandatory_policy_filter_applied": message_policy_filter is not None,
+            },
+        }
+    else:
+        message_results = await retrieve_ranked_messages(
+            pg=pg,
+            qdrant=qdrant,
+            settings=settings,
+            owner_id=owner_id,
+            query=query,
+            opts=opts,
+            conversation_id=conversation_id,
+            client_id=client_id,
+            context="retrieve_bundle",
+            policy_filter=message_policy_filter,
+            policy_debug=policy_debug,
+            vector_kwargs=vector_kwargs,
+        )
     ranked_semantic = message_results["ranked_semantic"]
 
-    artifact_k = retrieval_artifact_k(settings) if include_artifacts else 0
+    artifact_k = retrieval_artifact_k(settings) if include_artifacts and not recent_only else 0
     artifact_status = "not_requested" if artifact_k == 0 else "ok"
     artifact_omission_reasons: list[str] = []
     if artifact_k > 0 and artifact_policy_filter is not None and artifact_policy_filter.get("artifact_policy_empty"):
@@ -990,7 +1009,7 @@ async def build_retrieval_bundle(
         artifact_status = "degraded"
         artifact_omission_reasons.append("malformed_artifact_result")
 
-    artifact_snips = await pg.get_derived_text_snippets_by_ids(artifact_ids)
+    artifact_snips = [] if recent_only else await pg.get_derived_text_snippets_by_ids(artifact_ids)
     artifact_missing_source_count = max(0, len(artifact_ids) - len(artifact_snips))
     if artifact_missing_source_count:
         artifact_status = "degraded"
@@ -1056,17 +1075,35 @@ async def build_retrieval_bundle(
     ranked_artifacts.sort(key=lambda item: item[1]["final_score"], reverse=True)
     ranked_artifacts = ranked_artifacts[:artifact_k]
 
+    recent_kwargs = {"owner_id": owner_id} if recent_only else {}
     if message_policy_filter is None:
         recent_snips = await pg.get_recent_message_items(
             conversation_id=conversation_id,
             limit=getattr(settings, "recent_turns", 10),
+            **recent_kwargs,
         )
     else:
         recent_snips = await pg.get_recent_message_items(
             conversation_id=conversation_id,
             limit=getattr(settings, "recent_turns", 10),
+            **recent_kwargs,
             policy_filter=message_policy_filter,
         )
+    if recent_only:
+        eligible_recent = []
+        for snippet in recent_snips:
+            if snippet["conversation_id"] != str(conversation_id):
+                raise ValueError("recent conversation mismatch")
+            if message_policy_filter is not None:
+                policy_debug["post_fetch_validation_count"] += 1
+                _, rejection_reason = _mandatory_record_allowed(
+                    snippet.get("policy_metadata"), message_policy_filter,
+                )
+                if rejection_reason is not None:
+                    _add_policy_omission(policy_debug, rejection_reason)
+                    continue
+            eligible_recent.append(snippet)
+        recent_snips = eligible_recent
     source_refs = [
         {"ref_type": "message", "ref_id": snippet["message_id"]}
         for snippet in recent_snips
@@ -1232,9 +1269,9 @@ async def build_retrieval_bundle(
         ),
         retrieval_debug={
             **message_results["retrieval_debug"],
-            "retrieval_contract_mode": "augmented" if include_artifacts else "raw",
+            "retrieval_contract_mode": "recent_only" if recent_only else ("augmented" if include_artifacts else "raw"),
             "contract_version": "raw-retrieval-debug.v1",
-            "artifacts_included": include_artifacts,
+            "artifacts_included": include_artifacts and not recent_only,
             "artifact_candidates": len(artifact_snips),
             "artifact_ranked": len(ranked_artifacts),
             "artifact_status": artifact_status,
@@ -1418,7 +1455,7 @@ async def build_retrieval_response_payload(
 ) -> dict[str, Any]:
     normalized_query = query.strip()
     normalization_applied = normalized_query != query
-    if mode == "raw":
+    if mode in {"raw", "recent_only"}:
         bundle = await build_retrieval_bundle(
             pg=pg,
             qdrant=qdrant,
@@ -1430,6 +1467,7 @@ async def build_retrieval_response_payload(
             opts=opts,
             include_artifacts=False,
             include_verified_saves=False,
+            recent_only=mode == "recent_only",
             allowed_memory_domains=allowed_memory_domains,
             blocked_memory_domains=blocked_memory_domains,
             containment_policy=containment_policy,

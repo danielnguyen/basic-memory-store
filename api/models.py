@@ -20,7 +20,7 @@ RetrievalScope = Literal["conversation", "client", "owner"]
 TimeWindow = Literal["7d", "30d", "90d", "all"]
 RetrievalMode = Literal["recent", "balanced", "historical"]
 ConversationLifecycleState = Literal["open", "closed", "superseded"]
-RetrievalContractMode = Literal["augmented", "raw", "compare"]
+RetrievalContractMode = Literal["augmented", "raw", "compare", "recent_only"]
 RetrievalSourceType = Literal["message", "derived_text"]
 ArtifactContentClass = Literal[
     "document",
@@ -662,7 +662,7 @@ class RetrieveBundleRequest(BaseModel):
     query: str
     mode: RetrievalContractMode = Field(
         default="augmented",
-        description="Retrieval contract mode: augmented, raw canonical-only, or structural compare.",
+        description="Retrieval contract mode: augmented, raw canonical-only, structural compare, or recent_only without search.",
     )
     retrieval: Optional[RetrievalOptions] = None
     include_artifacts: Optional[bool] = None
@@ -672,6 +672,8 @@ class RetrieveBundleRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_legacy_domain_compatibility(self):
+        if self.mode == "recent_only" and self.retrieval is not None and self.retrieval.scope != "conversation":
+            raise ValueError("recent_only requires conversation scope")
         if self.containment_policy is None:
             return self
         if self.allowed_memory_domains is not None:
