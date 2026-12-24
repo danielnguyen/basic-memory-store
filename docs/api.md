@@ -750,6 +750,94 @@ its identity and metadata and appending one promotion event. Withdrawn, expired,
 superseded, demoted or conflicting records cannot be revived by stale requests.
 Existing records receive no automatic verification.
 
+### Verified conversational saves and recovery
+
+The same `POST /v1/internal/memory/promote` accepts the following exact shape
+with normal `X-API-Key` and a matching, single `X-Request-ID`. All identifiers
+and facts below are synthetic:
+
+```json
+{
+  "request_id": "conversationmemory-confirmation-123",
+  "owner_id": "owner",
+  "memory_type": "core",
+  "summary": "Clean the telescope every Tuesday",
+  "source_refs": [{
+    "ref_type": "message",
+    "ref_id": "00000000-0000-4000-8000-000000000002",
+    "support_kind": "explicit_user_confirmation"
+  }],
+  "conversational_save": {
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "confirmation_message_id": "00000000-0000-4000-8000-000000000002",
+    "confirmation_text": "Yes, save that exact fact.",
+    "approved_summary": "Clean the telescope every Tuesday",
+    "proposal_id": "proposal-123",
+    "proposal_revision": 1,
+    "confirmed": true,
+    "action_permitted": true
+  }
+}
+```
+
+The configured authenticated caller reports its existing exact preview,
+confirmation and permitted action. BMS relies on that service report; it does
+not interpret confirmation language or make another consent decision. The
+confirmation must match a persisted canonical `user` message, including its
+exact text, message owner, conversation and conversation owner. The approved
+summary must equal `summary`. The existing evaluator must admit it with the
+supplied `memory_type` (for example, a procedure may require `procedural`).
+No bridge header, extra top-level fields or source metadata are accepted on
+this path. Both booleans must be true, revisions must be integers from 1 to
+2147483647, and proposal IDs use 1–160 ASCII letters, digits, `.`, `_`, `:` or
+`-`, beginning with a letter or digit. Conversation/message IDs are canonical
+lowercase UUID strings. Confirmation text and summary are bounded to 4000
+characters. The stable request uses `conversationmemory-` followed by 1–141
+characters from the same identifier alphabet. Keep it unchanged for one action.
+
+One server-created `promoted` event stores `reason.conversation_save` with
+`schema_version: bms-conversation-save/v1`. It binds owner, request, source
+message, conversation, proposal/revision, confirmation text SHA-256, content
+digest, memory ID and the exact stored-version digest. The event contains no
+additional fact or confirmation text. The promotion response adds `proof` with
+that evidence plus the committed `summary` and `memory_type`; ordinary and
+GitHub responses have `proof: null`. Existing debug events remain historical.
+
+Concurrent identical requests produce one promotion event. Conflicting request,
+confirmation, source, fact or proposal revision returns 409 without changing the
+save. A proposal ID is consumed once per owner; two actions in one conversation
+need separate confirmations, proposals and requests. Malformed conversational
+requests, including a reserved request prefix without confirmation, fail without
+an ordinary-write fallback. Invalid bodies return 422, invalid reports or denied
+admission 403, and mismatched persisted confirmation or conflicting reuse 409.
+Missing authentication returns 401; request-header binding errors return 400.
+Persistence uncertainty returns a bounded 503 and no positive proof.
+
+After a lost response, use the authenticated, read-only endpoint:
+
+```text
+GET /v1/internal/memory/conversational-saves/conversationmemory-confirmation-123?owner_id=owner
+X-API-Key: <existing service API key>
+```
+
+It returns the same proof object directly, without needing the memory ID or
+resubmitting the write. Match owner, request, source, conversation, proposal and
+revision, exact fact/type, memory ID and version before acknowledging a save.
+A changed, expired, withdrawn, superseded, demoted or otherwise ineligible
+version has no positive proof (409). Unknown requests, rejected writes and other
+owners' requests return the same 404. A 404 is absence of committed proof at the
+read snapshot, not proof that an in-flight request failed. Invalid lookup input
+returns 422; unavailable verification returns 503. On uncertainty, reconcile by
+reading and withhold the success acknowledgement. This read uses PostgreSQL
+only, without messages, embeddings, vectors or writes.
+
+Both keyword and semantic `verified_saves` retrieval now recognize current
+conversational events using the existing version check and indexer. Ordinary
+chat history and caller-supplied proof never qualify. Indexing failure leaves
+the durable save and proof intact; keyword discovery remains available and the
+existing targeted verified-save reindex command can repair vectors. Existing
+retrieval restrictions, recent-only behavior and semantic thresholds apply.
+
 ## Direct chat retirement
 
 BMS `POST /v1/chat` and `POST /v1/orchestrate/chat` have been removed and return

@@ -599,3 +599,94 @@ def test_verified_save_rejects_ambiguous_or_unapproved_input(monkeypatch):
                                json=payload)
         assert ordinary.status_code == 200
         assert "verified_bridge" not in pg.promote_calls[-1]
+
+
+def _conversation_payload():
+    mid = str(uuid.uuid4())
+    return {
+        "request_id": "conversationmemory-test", "owner_id": "owner", "memory_type": "core",
+        "summary": "Clean the telescope every Tuesday",
+        "source_refs": [{"ref_type": "message", "ref_id": mid, "support_kind": "explicit_user_confirmation"}],
+        "conversational_save": {
+            "conversation_id": str(uuid.uuid4()), "confirmation_message_id": mid,
+            "confirmation_text": "Yes, save that exact fact.", "approved_summary": "Clean the telescope every Tuesday",
+            "proposal_id": "proposal-test", "proposal_revision": 1, "confirmed": True, "action_permitted": True,
+        },
+    }
+
+
+def test_conversational_contract_rejects_malformed_reports_without_ordinary_write(monkeypatch):
+    import copy
+
+    pg = FakePG()
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "pg", pg)
+    payload = _conversation_payload()
+    headers = {"X-API-Key": "testkey", "X-Request-ID": payload["request_id"]}
+    with TestClient(main_module.app) as client:
+        invalid = [{**payload, "conversational_save": None}, {k: v for k, v in payload.items() if k != "conversational_save"}]
+        for field, value in (
+            ("confirmed", False), ("confirmed", 1), ("action_permitted", False), ("action_permitted", "true"),
+            ("proposal_revision", True), ("proposal_revision", "1"), ("proposal_revision", 0),
+            ("proposal_id", ""), ("proposal_id", "x" * 161), ("conversation_id", "x" * 36),
+            ("confirmation_message_id", str(uuid.uuid4())), ("approved_summary", "another fact"),
+            ("confirmation_text", "private-sentinel" * 400), ("unknown", True),
+        ):
+            item = copy.deepcopy(payload)
+            item["conversational_save"][field] = value
+            invalid.append(item)
+        for key in payload["conversational_save"]:
+            item = copy.deepcopy(payload)
+            del item["conversational_save"][key]
+            invalid.append(item)
+        for patch in ({"reinforce": False}, {"scores": {}}, {"proof": {}}, {"memory_type": "procedural"},
+                      {"explanation": {"source": "conversation_memory_ingest"}},
+                      {"source_refs": [{**payload["source_refs"][0], "metadata": {"confirmed": True}}]},
+                      {"summary": " padded fact "}, {"owner_id": " owner"},
+                      {"source_refs": [{**payload["source_refs"][0], "ref_type": "github_issue"}]}):
+            invalid.append({**payload, **patch})
+        for item in invalid:
+            result = client.post("/v1/internal/memory/promote", json=item, headers=headers)
+            assert result.status_code in (403, 422), result.text
+            assert payload["summary"] not in result.text and "private-sentinel" not in result.text
+        for key in ("X-API-Key", "X-Request-ID"):
+            assert client.post("/v1/internal/memory/promote", json=payload,
+                               headers={k: v for k, v in headers.items() if k != key}).status_code in (400, 401)
+            assert client.post("/v1/internal/memory/promote", json=payload,
+                               headers=list(headers.items()) + [(key, headers[key])]).status_code in (400, 401, 403)
+        for content in (json.dumps(payload)[:-1] + ',"owner_id":"owner"}',
+                        json.dumps(payload).replace('"proposal_revision": 1', '"proposal_revision": 1, "proposal_revision": 1')):
+            assert client.post("/v1/internal/memory/promote", content=content,
+                               headers={**headers, "Content-Type": "application/json"}).status_code == 403
+        assert client.post("/v1/internal/memory/promote", json=payload,
+                           headers={**headers, "X-BMS-Memory-Bridge-Key": "b" * 48}).status_code == 403
+        assert pg.promote_calls == []
+        monkeypatch.setattr(main_module, "evaluate_promotion_candidate",
+                            lambda _: {"decision": "suppress", "target_memory_type": "core"})
+        assert client.post("/v1/internal/memory/promote", json=payload, headers=headers).status_code == 403
+        assert pg.promote_calls == []
+
+
+def test_conversational_proof_auth_errors_are_bounded(monkeypatch, caplog):
+    calls = []
+
+    async def unavailable(**kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("private-sentinel")
+
+    pg = FakePG()
+    pg.get_conversational_save_proof = unavailable
+    monkeypatch.setattr(main_module, "settings", _settings())
+    monkeypatch.setattr(main_module, "pg", pg)
+    path = "/v1/internal/memory/conversational-saves/conversationmemory-test"
+    with TestClient(main_module.app) as client:
+        assert client.get(path, params={"owner_id": "owner"}).status_code == 401
+        for params in ({}, {"owner_id": ""}, {"owner_id": "private-sentinel" * 20}):
+            response = client.get(path, params=params, headers={"X-API-Key": "testkey"})
+            assert response.status_code == 422 and "private-sentinel" not in response.text
+        assert calls == []
+        response = client.get(path, params={"owner_id": "owner"}, headers={"X-API-Key": "testkey"})
+        assert response.status_code == 503 and "proof" not in response.json()
+        assert "private-sentinel" not in response.text
+        assert calls == [{"owner_id": "owner", "request_id": "conversationmemory-test"}]
+    assert "private-sentinel" not in caplog.text
