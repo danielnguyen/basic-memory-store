@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import re
+from uuid import UUID
 from typing import Any
 
 from services.memory_lifecycle import effective_freshness_state
@@ -111,6 +113,61 @@ def bridge_save_evidence(row: dict[str, Any], request_id: str) -> dict[str, Any]
         }).encode("utf-8")).hexdigest(),
         "version_digest": sha256(_compact_json(version).encode("utf-8")).hexdigest(),
     }
+
+
+def conversation_save_evidence(
+    row: dict[str, Any], request_id: str, confirmation: dict[str, Any],
+) -> dict[str, Any]:
+    evidence = bridge_save_evidence(row, request_id)
+    evidence.pop("schema")
+    return {
+        **evidence, "schema_version": "bms-conversation-save/v1",
+        **{key: confirmation[key] for key in (
+            "conversation_id", "confirmation_message_id", "confirmation_digest",
+            "proposal_id", "proposal_revision",
+        )},
+    }
+
+
+def current_save_evidence(row: dict[str, Any], reason: dict[str, Any]) -> dict[str, Any] | None:
+    """Only server-owned promotion evidence for the exact eligible version counts."""
+    if (row.get("status") != "active" or row.get("promotion_state") != "promoted"
+            or row.get("superseded_by_memory_id") is not None
+            or (row.get("expires_at") is not None and datetime.fromisoformat(
+                str(row["expires_at"])).astimezone(timezone.utc) <= datetime.now(timezone.utc))):
+        return None
+    try:
+        request_id = reason["request_id"]
+        if not isinstance(request_id, str) or not request_id:
+            return None
+        if "conversation_save" in reason and "bridge_save" not in reason:
+            proof = reason["conversation_save"]
+            if (not isinstance(proof, dict)
+                    or not re.fullmatch(r"conversationmemory-[A-Za-z0-9][A-Za-z0-9._:-]{0,140}", request_id)
+                    or any(str(UUID(proof[key])) != proof[key] for key in (
+                        "conversation_id", "confirmation_message_id"))
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}", proof["proposal_id"])
+                    or type(proof["proposal_revision"]) is not int
+                    or not 1 <= proof["proposal_revision"] <= 2147483647
+                    or not re.fullmatch(r"[0-9a-f]{64}", proof["confirmation_digest"])
+                    or row["source_refs_json"] != [{
+                        "ref_type": "message", "ref_id": proof["confirmation_message_id"],
+                        "support_kind": "explicit_user_confirmation",
+                    }]):
+                return None
+            expected = conversation_save_evidence(row, request_id, proof)
+        elif "bridge_save" in reason and "conversation_save" not in reason:
+            proof = reason["bridge_save"]
+            expected = bridge_save_evidence(row, request_id)
+        else:
+            return None
+        return expected if proof == expected else None
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def conversation_save_proof(row: dict[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    return {**evidence, "summary": row["summary"], "memory_type": row["memory_type"]}
 
 
 async def index_verified_save(pg: Any, qdrant: Any, *, owner_id: str, memory_id: Any) -> bool:

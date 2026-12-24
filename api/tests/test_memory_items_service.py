@@ -156,3 +156,37 @@ def test_bridge_evidence_binds_version_and_normalizes_timestamps():
                          ("updated_at", "2026-01-02 05:00:00+00:00"), ("status", "retracted"),
                          ("explanation_json", {"restricted": True}), ("scores_json", {"salience_score": 0.2})):
         assert bridge_save_evidence({**row, field: value}, "githubmemory-123") != evidence
+
+
+def test_conversation_evidence_binds_proposal_source_and_current_version_without_text_copy():
+    from copy import deepcopy
+    from hashlib import sha256
+    from uuid import uuid4
+    from services.memory_items import conversation_save_evidence, current_save_evidence
+
+    mid = str(uuid4())
+    row = {
+        "memory_id": str(uuid4()), "owner_id": "owner", "memory_type": "core",
+        "summary": "Clean the telescope every Tuesday", "status": "active", "promotion_state": "promoted",
+        "source_refs_json": [{"ref_type": "message", "ref_id": mid, "support_kind": "explicit_user_confirmation"}],
+        "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00",
+    }
+    report = {"conversation_id": str(uuid4()), "confirmation_message_id": mid,
+              "proposal_id": "proposal-123", "proposal_revision": 1,
+              "confirmation_digest": sha256(b"Yes, save that exact fact.").hexdigest()}
+    proof = conversation_save_evidence(row, "conversationmemory-test", report)
+    reason = {"request_id": "conversationmemory-test", "conversation_save": proof}
+    assert current_save_evidence(row, reason) == proof
+    assert row["summary"] not in str(proof) and "Yes, save" not in str(proof)
+    for field, value in (("summary", "Edited fact"), ("owner_id", "another-owner"),
+                         ("status", "retracted"), ("promotion_state", "candidate"),
+                         ("updated_at", "2026-01-02T00:00:00+00:00")):
+        assert current_save_evidence({**row, field: value}, reason) is None
+    for field, value in (("confirmation_message_id", str(uuid4())), ("confirmation_message_id", 3),
+                         ("proposal_revision", True), ("proposal_revision", 0),
+                         ("schema_version", "bms-bridge-save/v1"), ("confirmation_digest", "")):
+        copied = deepcopy(reason)
+        copied["conversation_save"][field] = value
+        assert current_save_evidence(row, copied) is None
+    assert current_save_evidence(row, {**reason, "bridge_save": proof}) is None
+    assert current_save_evidence(row, {**reason, "request_id": "other-request"}) is None

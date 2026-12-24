@@ -24,7 +24,9 @@ from services.acquisition_history import (
     evaluate_support_records,
 )
 from services.derivation_versions import EPISODE_DERIVATION_VERSION, MEMORY_ITEM_DERIVATION_VERSION
-from services.memory_items import bridge_save_evidence
+from services.memory_items import (
+    bridge_save_evidence, conversation_save_evidence, current_save_evidence, conversation_save_proof,
+)
 from services.memory_lifecycle import bounded_transition_reason
 
 
@@ -3566,6 +3568,7 @@ class PostgresStore:
         supersedes_memory_id: UUID | None,
         derivation_version: str = MEMORY_ITEM_DERIVATION_VERSION,
         verified_bridge: bool = False,
+        conversational_save: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         select_cols = """
             id, owner_id, memory_type, summary, source_refs_json, source_ref_hash,
@@ -3574,6 +3577,14 @@ class PostgresStore:
             derivation_version, confidence, explanation_json, generation_trace_id,
             created_at, updated_at
         """
+        verified_save = verified_bridge or conversational_save is not None
+        proof_key = "conversation_save" if conversational_save is not None else "bridge_save"
+
+        def save_evidence(item):
+            if conversational_save is not None:
+                return conversation_save_evidence(item, request_id, conversational_save)
+            return bridge_save_evidence(item, request_id)
+
         events_appended: list[str] = []
         incoming_for_compare = {
             "memory_type": memory_type,
@@ -3590,24 +3601,47 @@ class PostgresStore:
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
                 # Request and source locks cover fresh rows as well as existing items.
-                if verified_bridge:
+                if verified_save:
                     await cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));",
                                       ("bridge-request:" + owner_id + ":" + request_id,))
                 await cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));",
                                   ("memory-source:" + owner_id + ":" + source_ref_hash,))
-                if verified_bridge:
+                if conversational_save is not None:
+                    await cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0));",
+                                      ("conversation-proposal:" + owner_id + ":" + conversational_save["proposal_id"],))
+                    # Bind the reported confirmation to a canonical user message in this owner/thread.
                     await cur.execute(
-                        """SELECT memory_id, reason_json->'bridge_save'
+                        f"""SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                            WHERE m.id = %s AND m.conversation_id = %s AND m.owner_id = %s
+                              AND c.owner_id = %s AND m.role = 'user' AND m.content = %s
+                              AND {_canonical_message_sql('m')} FOR SHARE OF m, c;""",
+                        (UUID(conversational_save["confirmation_message_id"]),
+                         UUID(conversational_save["conversation_id"]), owner_id, owner_id,
+                         conversational_save["confirmation_text"]),
+                    )
+                    if await cur.fetchone() is None:
+                        raise ValueError("Invalid conversational confirmation")
+                    await cur.execute(
+                        """SELECT 1 FROM memory_events WHERE owner_id = %s AND event_type = 'promoted'
+                           AND reason_json->'conversation_save'->>'proposal_id' = %s
+                           AND reason_json->>'request_id' IS DISTINCT FROM %s;""",
+                        (owner_id, conversational_save["proposal_id"], request_id),
+                    )
+                    if await cur.fetchone() is not None:
+                        raise ValueError("Conflicting conversational proposal")
+                if verified_save:
+                    await cur.execute(
+                        """SELECT memory_id, reason_json
                            FROM memory_events WHERE owner_id = %s AND event_type = 'promoted'
                              AND reason_json->>'request_id' = %s
-                             AND reason_json ? 'bridge_save';""",
+                             AND (reason_json ? 'bridge_save' OR reason_json ? 'conversation_save');""",
                         (owner_id, request_id),
                     )
                     admissions = await cur.fetchall()
                     if admissions:
                         if len(admissions) != 1:
                             raise ValueError("Conflicting bridge request")
-                        admitted_id, evidence = admissions[0]
+                        admitted_id, reason = admissions[0]
                         await cur.execute(
                             f"SELECT {select_cols} FROM memory_items WHERE id = %s AND owner_id = %s FOR UPDATE;",
                             (admitted_id, owner_id),
@@ -3619,7 +3653,10 @@ class PostgresStore:
                                 or current["expires_at"] is not None
                                 or current["summary"] != summary or current["memory_type"] != memory_type
                                 or current["source_refs_json"] != source_refs_json
-                                or evidence != bridge_save_evidence(current, request_id)):
+                                or current_save_evidence(current, reason) != save_evidence(current)
+                                or reason.get(proof_key) != save_evidence(current)
+                                or (conversational_save is not None and any(
+                                    current.get(k) != v for k, v in incoming_for_compare.items()))):
                             raise ValueError("Conflicting bridge request")
                         return {"memory": current, "created": False, "updated": False,
                                 "reinforced": False, "superseded": False, "events_appended": []}
@@ -3636,7 +3673,7 @@ class PostgresStore:
                         current = self._memory_item_from_row(row)
                         await cur.execute(
                             """SELECT 1 FROM memory_events WHERE memory_id = %s AND owner_id = %s
-                               AND event_type = 'promoted' AND reason_json ? 'bridge_save';""",
+                               AND event_type = 'promoted' AND (reason_json ? 'bridge_save' OR reason_json ? 'conversation_save');""",
                             (row[0], owner_id),
                         )
                         if (await cur.fetchone() is not None or current["status"] != "active"
@@ -3646,13 +3683,15 @@ class PostgresStore:
                                 or current["superseded_by_memory_id"] is not None
                                 or current["summary"] != summary or current["memory_type"] != memory_type
                                 or current["source_refs_json"] != source_refs_json
-                                or current["explanation_json"] != explanation_json):
+                                or current["explanation_json"] != explanation_json
+                                or (conversational_save is not None and any(
+                                    current.get(k) != v for k, v in incoming_for_compare.items()))):
                             raise ValueError("Conflicting bridge request")
                         await cur.execute(
                             """INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
                                VALUES (%s, %s, 'promoted', %s::jsonb);""",
                             (row[0], owner_id, Json({"request_id": request_id,
-                             "bridge_save": bridge_save_evidence(current, request_id)})),
+                             proof_key: save_evidence(current)})),
                         )
                         return {"memory": current, "created": False, "updated": False,
                                 "reinforced": False, "superseded": False, "events_appended": ["promoted"]}
@@ -3801,8 +3840,8 @@ class PostgresStore:
                             """,
                             (memory_id, owner_id, event_type, Json({
                                 "request_id": request_id,
-                                **({"bridge_save": bridge_save_evidence(self._memory_item_from_row(row), request_id)}
-                                   if verified_bridge and event_type == "promoted" else {}),
+                                **({proof_key: save_evidence(self._memory_item_from_row(row))}
+                                   if verified_save and event_type == "promoted" else {}),
                             })),
                         )
                         events_appended.append(event_type)
@@ -3959,7 +3998,7 @@ class PostgresStore:
                         memory_id,
                         owner_id,
                         event_type,
-                        Json({**{k: v for k, v in reason_json.items() if k != "bridge_save"}, "request_id": request_id}),
+                        Json({**{k: v for k, v in reason_json.items() if k not in {"bridge_save", "conversation_save"}}, "request_id": request_id}),
                     ),
                 )
         return await self.get_memory_debug(memory_id, owner_id)
@@ -4012,7 +4051,7 @@ class PostgresStore:
                     INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
                     VALUES (%s, %s, 'reinforced', %s::jsonb);
                     """,
-                    (memory_id, owner_id, Json({**{k: v for k, v in reason_json.items() if k != "bridge_save"}, "request_id": request_id})),
+                    (memory_id, owner_id, Json({**{k: v for k, v in reason_json.items() if k not in {"bridge_save", "conversation_save"}}, "request_id": request_id})),
                 )
         return self._memory_item_from_row(updated_row)
 
@@ -4076,7 +4115,7 @@ class PostgresStore:
                         owner_id,
                         Json(
                             {
-                                **{k: v for k, v in reason_json.items() if k != "bridge_save"},
+                                **{k: v for k, v in reason_json.items() if k not in {"bridge_save", "conversation_save"}},
                                 "request_id": request_id,
                                 "previous_salience_score": previous_salience,
                                 "new_salience_score": new_salience,
@@ -4366,7 +4405,8 @@ class PostgresStore:
                             JOIN LATERAL (
                                 SELECT jsonb_agg(e.reason_json) AS reasons FROM memory_events e
                                 WHERE e.memory_id = m.id AND e.owner_id = m.owner_id
-                                  AND e.event_type = 'promoted' AND e.reason_json ? 'bridge_save'
+                                  AND e.event_type = 'promoted'
+                                  AND (e.reason_json ? 'bridge_save' OR e.reason_json ? 'conversation_save')
                             ) proof ON proof.reasons IS NOT NULL
                             WHERE {' AND '.join(conditions)} ORDER BY {order} LIMIT %s""",
                         params,
@@ -4378,15 +4418,42 @@ class PostgresStore:
             for reason in row[19]:
                 if not isinstance(reason, dict):
                     continue
-                request_id = reason.get("request_id")
-                try:
-                    expected = bridge_save_evidence(item, request_id)
-                except (KeyError, ValueError, TypeError, IndexError):
-                    continue
-                if isinstance(request_id, str) and request_id and reason.get("bridge_save") == expected:
+                expected = current_save_evidence(item, reason)
+                if expected is not None:
                     candidates.append({**item, "version_digest": expected["version_digest"]})
                     break
         return candidates
+
+    async def get_conversational_save_proof(self, *, owner_id: str, request_id: str) -> dict[str, Any] | None:
+        """Recover committed evidence by request without messages, search, or another write."""
+        columns = """
+            m.id, m.owner_id, m.memory_type, m.summary, m.source_refs_json, m.source_ref_hash,
+            m.scores_json, m.promotion_state, m.status, m.supersedes_memory_id,
+            m.superseded_by_memory_id, m.last_reinforced_at, m.expires_at,
+            m.derivation_version, m.confidence, m.explanation_json, m.generation_trace_id,
+            m.created_at, m.updated_at
+        """
+        async with self.pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET TRANSACTION READ ONLY")
+                await conn.execute("SET LOCAL statement_timeout = '2s'")
+                rows = await (await conn.execute(
+                    f"""SELECT {columns}, e.reason_json FROM memory_events e
+                        JOIN memory_items m ON m.id = e.memory_id AND m.owner_id = e.owner_id
+                        WHERE e.owner_id = %s AND e.event_type = 'promoted'
+                          AND e.reason_json->>'request_id' = %s
+                          AND e.reason_json ? 'conversation_save' LIMIT 2;""",
+                    (owner_id, request_id),
+                )).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ValueError("Conversational save proof is not current")
+        item = self._memory_item_from_row(rows[0][:19])
+        evidence = current_save_evidence(item, rows[0][19])
+        if evidence is None:
+            raise ValueError("Conversational save proof is not current")
+        return conversation_save_proof(item, evidence)
 
     async def get_memory_debug(self, memory_id: UUID, owner_id: str) -> dict[str, Any] | None:
         select_cols = """
@@ -4465,7 +4532,7 @@ class PostgresStore:
                         INSERT INTO memory_events (memory_id, owner_id, event_type, reason_json)
                         VALUES (%s, %s, %s, %s::jsonb);
                         """,
-                        (memory_id, owner_id, event_type, Json({k: v for k, v in reason_json.items() if k != "bridge_save"})),
+                        (memory_id, owner_id, event_type, Json({k: v for k, v in reason_json.items() if k not in {"bridge_save", "conversation_save"}})),
                     )
         return await self.get_memory_debug(memory_id, owner_id)
 

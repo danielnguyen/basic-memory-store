@@ -151,6 +151,7 @@ from models import (
     MemorySearchResponse,
     MemoryPromoteRequest,
     MemoryPromoteResponse,
+    ConversationalSaveProof,
     MemoryReinforceRequest,
     MemoryTransitionRequest,
     MemoryTransitionResponse,
@@ -286,8 +287,10 @@ app = FastAPI(
 
 @app.exception_handler(RequestValidationError)
 async def private_memory_validation_error(request: Request, exc: RequestValidationError):
-    if request.method == "POST" and request.url.path == "/v1/internal/memory/promote":
-        return JSONResponse(status_code=422, content={"detail": "Invalid promotion request"})
+    if ((request.method == "POST" and request.url.path == "/v1/internal/memory/promote")
+            or request.url.path.startswith("/v1/internal/memory/conversational-saves/")):
+        detail = "Invalid promotion request" if request.method == "POST" else "Invalid conversational proof request"
+        return JSONResponse(status_code=422, content={"detail": detail})
     return await request_validation_exception_handler(request, exc)
 
 
@@ -1905,7 +1908,13 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
 
     bridge_headers = request.headers.getlist("x-bms-memory-bridge-key")
     verified_bridge = False
-    if bridge_headers:
+    conversational_save = None
+    conversation_requested = (
+        "conversational_save" in body.model_fields_set
+        or request_id.startswith("conversationmemory-")
+        or body.explanation.get("source") == "conversation_memory_ingest"
+    )
+    if bridge_headers or conversation_requested:
         def unique_members(pairs):
             result = {}
             for name, value in pairs:
@@ -1917,7 +1926,44 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
         try:
             bridge_payload = json.loads(await request.body(), object_pairs_hook=unique_members)
         except (ValueError, UnicodeDecodeError):
-            raise HTTPException(status_code=403, detail="Invalid bridge promotion") from None
+            detail = "Invalid conversational promotion" if conversation_requested else "Invalid bridge promotion"
+            raise HTTPException(status_code=403, detail=detail) from None
+    if conversation_requested:
+        confirmation = body.conversational_save
+        if (bridge_headers or confirmation is None
+                or len(request.headers.getlist("x-api-key")) != 1
+                or len(request.headers.getlist("x-request-id")) != 1
+                or request.headers.get("x-request-id") != request_id
+                or not re.fullmatch(r"conversationmemory-[A-Za-z0-9][A-Za-z0-9._:-]{0,140}", request_id)
+                or set(bridge_payload) != {"request_id", "owner_id", "memory_type", "summary", "source_refs", "conversational_save"}
+                or body.owner_id != body.owner_id.strip()
+                or body.summary != body.summary.strip() or not body.summary.strip()
+                or confirmation.approved_summary != body.summary
+                or confirmation.confirmed is not True or confirmation.action_permitted is not True
+                or bridge_payload["source_refs"] != [{
+                    "ref_type": "message", "ref_id": confirmation.confirmation_message_id,
+                    "support_kind": "explicit_user_confirmation",
+                }]):
+            raise HTTPException(status_code=403, detail="Invalid conversational promotion")
+        try:
+            if any(str(UUID(value)) != value for value in (
+                confirmation.conversation_id, confirmation.confirmation_message_id,
+            )):
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(status_code=403, detail="Invalid conversational promotion") from None
+        evaluation = evaluate_promotion_candidate({
+            "summary": body.summary, "source_refs": normalized_refs, "explicit_instruction": True,
+        })
+        if evaluation["decision"] != "promote" or evaluation["target_memory_type"] != body.memory_type:
+            raise HTTPException(status_code=403, detail="Invalid conversational promotion")
+        from hashlib import sha256
+
+        conversational_save = {
+            **confirmation.model_dump(),
+            "confirmation_digest": sha256(confirmation.confirmation_text.encode("utf-8")).hexdigest(),
+        }
+    elif bridge_headers:
         configured_key = getattr(settings, "memory_bridge_key", "")
         configured_owner = getattr(settings, "memory_bridge_owner_id", "")
         shared_key = settings.memory_api_key
@@ -1959,6 +2005,7 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
     try:
         result = await pg.promote_memory_item(
             **({"verified_bridge": True} if verified_bridge else {}),
+            **({"conversational_save": conversational_save} if conversational_save is not None else {}),
             owner_id=body.owner_id,
             memory_type=body.memory_type,
             summary=body.summary,
@@ -1967,7 +2014,8 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
             scores_json=normalize_scores(body.scores),
             promotion_state="promoted",
             confidence=body.confidence,
-            explanation_json=body.explanation,
+            explanation_json=({"source": "conversation_memory_ingest", "explicit_user_request": True}
+                              if conversational_save is not None else body.explanation),
             generation_trace_id=body.generation_trace_id,
             expires_at=body.expires_at.isoformat() if body.expires_at else None,
             request_id=request_id,
@@ -1975,11 +2023,19 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
             supersedes_memory_id=supersedes_memory_id,
         )
     except KeyError as e:
+        if conversational_save is not None:
+            raise HTTPException(status_code=503, detail="Conversational save outcome unavailable; reconcile by request") from None
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
+        detail = "Conflicting conversational save" if conversational_save is not None else str(e)
+        raise HTTPException(status_code=409, detail=detail) from None
+    except Exception:
+        if conversational_save is None:
+            raise
+        logging.warning("Conversational save persistence unavailable")
+        raise HTTPException(status_code=503, detail="Conversational save outcome unavailable; reconcile by request") from None
 
-    if verified_bridge:
+    if verified_bridge or conversational_save is not None:
         try:
             from services.memory_items import index_verified_save
 
@@ -1988,7 +2044,15 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
         except Exception:
             logging.warning("Verified save indexing unavailable (non-fatal)")
 
+    proof = None
+    if conversational_save is not None:
+        from services.memory_items import conversation_save_evidence, conversation_save_proof
+
+        proof = conversation_save_proof(result["memory"], conversation_save_evidence(
+            result["memory"], request_id, conversational_save,
+        ))
     return MemoryPromoteResponse(
+        proof=proof,
         request_id=request_id,
         memory=MemoryItemResponse(**shape_memory_item(result["memory"])),
         created=result["created"],
@@ -1997,6 +2061,31 @@ async def promote_memory(body: MemoryPromoteRequest, request: Request):
         superseded=result["superseded"],
         events_appended=result["events_appended"],
     )
+
+
+@app.get(
+    "/v1/internal/memory/conversational-saves/{save_request_id}",
+    response_model=ConversationalSaveProof,
+    tags=["memory-internal"],
+    dependencies=[Depends(require_api_key)],
+    summary="Recover current committed conversational save proof without writing",
+)
+async def get_conversational_save_proof(
+    save_request_id: str, owner_id: str = Query(..., min_length=1, max_length=160),
+):
+    if (owner_id != owner_id.strip() or not re.fullmatch(
+            r"conversationmemory-[A-Za-z0-9][A-Za-z0-9._:-]{0,140}", save_request_id)):
+        raise HTTPException(status_code=422, detail="Invalid conversational proof request")
+    try:
+        proof = await pg.get_conversational_save_proof(owner_id=owner_id, request_id=save_request_id)
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Conversational save proof is not current") from None
+    except Exception:
+        logging.warning("Conversational save proof unavailable")
+        raise HTTPException(status_code=503, detail="Conversational save proof unavailable") from None
+    if proof is None:
+        raise HTTPException(status_code=404, detail="Conversational save proof not found")
+    return proof
 
 
 @app.post(

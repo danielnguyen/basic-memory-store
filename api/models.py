@@ -1291,6 +1291,37 @@ class MemorySearchResponse(BaseModel):
     memories: List[MemorySearchItem] = Field(default_factory=list, max_length=10)
 
 
+class ConversationalSaveConfirmation(BaseModel):
+    """The authenticated caller reports its existing confirmation and action decision."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    conversation_id: str = Field(..., min_length=36, max_length=36)
+    confirmation_message_id: str = Field(..., min_length=36, max_length=36)
+    confirmation_text: str = Field(..., min_length=1, max_length=4000)
+    approved_summary: str = Field(..., min_length=1, max_length=4000)
+    proposal_id: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$")
+    proposal_revision: int = Field(..., ge=1, le=2147483647)
+    confirmed: bool
+    action_permitted: bool
+
+
+class ConversationalSaveProof(BaseModel):
+    schema_version: Literal["bms-conversation-save/v1"]
+    memory_id: str
+    owner_id: str
+    request_id: str
+    source_ref: str
+    conversation_id: str
+    confirmation_message_id: str
+    confirmation_digest: str
+    proposal_id: str
+    proposal_revision: int
+    content_digest: str
+    version_digest: str
+    summary: str
+    memory_type: str
+
+
 class MemoryPromoteRequest(BaseModel):
     request_id: str = Field(..., min_length=1, max_length=160)
     owner_id: str = Field(..., min_length=1, max_length=160)
@@ -1305,9 +1336,11 @@ class MemoryPromoteRequest(BaseModel):
     expires_at: Optional[datetime] = None
     reinforce: bool = False
     supersedes_memory_id: Optional[str] = None
+    conversational_save: Optional[ConversationalSaveConfirmation] = None
 
 
 class MemoryPromoteResponse(BaseModel):
+    proof: Optional[ConversationalSaveProof] = None
     request_id: str
     memory: MemoryItemResponse
     created: bool

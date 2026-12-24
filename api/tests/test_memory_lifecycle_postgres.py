@@ -1207,3 +1207,308 @@ def test_recent_only_postgres_policy_before_limit_and_publication(monkeypatch, p
         denied = _save_retrieve(client, cid, mode="recent_only", retrieval={"scope": "conversation"},
                                 containment_policy=_mandatory_policy(domains=[]))
         assert denied.status_code == 200 and denied.json()["bundle"]["recent"] == []
+
+
+def _conversation_request(client, *, cid=None, request_id=None, summary="Clean the telescope every Tuesday"):
+    cid = cid or client.portal.call(main_module.pg.create_conversation, "bridge-owner", "synthetic-chat")
+    confirmation_text = "Yes, save that exact fact."
+    mid = client.portal.call(main_module.pg.add_message, cid, "bridge-owner", "user", confirmation_text)
+    return {
+        "request_id": request_id or f"conversationmemory-{uuid4()}",
+        "owner_id": "bridge-owner", "memory_type": "core", "summary": summary,
+        "source_refs": [{"ref_type": "message", "ref_id": str(mid), "support_kind": "explicit_user_confirmation"}],
+        "conversational_save": {
+            "conversation_id": str(cid), "confirmation_message_id": str(mid),
+            "confirmation_text": confirmation_text, "approved_summary": summary,
+            "proposal_id": str(uuid4()), "proposal_revision": 1,
+            "confirmed": True, "action_permitted": True,
+        },
+    }
+
+
+def _conversation_post(client, payload):
+    return client.post("/v1/internal/memory/promote", json=payload,
+                       headers={"X-API-Key": "testkey", "X-Request-ID": payload["request_id"]})
+
+
+def _conversation_proof(client, payload, **params):
+    return client.get(f"/v1/internal/memory/conversational-saves/{payload['request_id']}",
+                      params={"owner_id": payload["owner_id"], **params}, headers={"X-API-Key": "testkey"})
+
+
+def test_conversation_save_lost_reply_recovers_committed_proof_without_write(monkeypatch, postgres_database):
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _conversation_request(client)
+        import httpx
+
+        def lose_successful_reply(response):
+            assert response.status_code == 200
+            raise httpx.ReadError("synthetic lost reply", request=response.request)
+
+        client.event_hooks["response"] = [lose_successful_reply]
+        with pytest.raises(httpx.ReadError, match="synthetic lost reply"):
+            _conversation_post(client, payload)
+        client.event_hooks["response"] = []
+        with psycopg.connect(postgres_database) as conn:
+            before = conn.execute("SELECT id, memory_id, reason_json FROM memory_events ORDER BY id").fetchall()
+            promoted = [r[2]["conversation_save"] for r in before if "conversation_save" in r[2]]
+            assert len(promoted) == 1
+            assert payload["summary"] not in str(before)
+            assert payload["conversational_save"]["confirmation_text"] not in str(before)
+        recovered = _conversation_proof(client, payload)
+        assert recovered.status_code == 200, recovered.text
+        proof = recovered.json()
+        assert proof == {**promoted[0], "summary": payload["summary"], "memory_type": payload["memory_type"]}
+        assert proof["request_id"] == payload["request_id"]
+        assert proof["summary"] == payload["summary"]
+        assert all(str(row[1]) == proof["memory_id"] for row in before)
+        assert proof["proposal_id"] == payload["conversational_save"]["proposal_id"]
+        assert proof["proposal_revision"] == 1
+        assert proof["version_digest"] == promoted[0]["version_digest"]
+        assert "confirmation_text" not in proof
+        # Reopening with a different session timezone leaves the same event/version intact.
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(make_conninfo(postgres_database, options="-c timezone=America/Toronto")) as conn:
+            row = conn.execute("""SELECT id, owner_id, memory_type, summary, source_refs_json, source_ref_hash,
+                scores_json, promotion_state, status, supersedes_memory_id, superseded_by_memory_id,
+                last_reinforced_at, expires_at, derivation_version, confidence, explanation_json,
+                generation_trace_id, created_at, updated_at FROM memory_items WHERE id = %s""", (proof["memory_id"],)).fetchone()
+            from services.memory_items import current_save_evidence
+            reason = next(r[2] for r in before if "conversation_save" in r[2])
+            assert current_save_evidence(main_module.pg._memory_item_from_row(row), reason) == promoted[0]
+        assert _conversation_proof(client, payload, owner_id="other-owner").status_code == 404
+        assert _conversation_proof(client, {**payload, "request_id": "conversationmemory-unknown"}).status_code == 404
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT id, memory_id, reason_json FROM memory_events ORDER BY id").fetchall() == before
+
+
+@pytest.mark.parametrize("invalid", ["assistant", "tool", "wrong_message_owner", "wrong_thread_owner", "wrong_thread", "missing", "changed_text"])
+def test_conversation_save_requires_canonical_owner_user_confirmation(monkeypatch, postgres_database, invalid):
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _conversation_request(client)
+        report = payload["conversational_save"]
+        with psycopg.connect(postgres_database) as conn:
+            persisted = conn.execute("SELECT role, owner_id, conversation_id, content FROM messages WHERE id = %s",
+                                     (report["confirmation_message_id"],)).fetchone()
+            assert persisted == ("user", payload["owner_id"], UUID(report["conversation_id"]), report["confirmation_text"])
+            if invalid in {"assistant", "tool"}:
+                conn.execute("UPDATE messages SET role = %s WHERE id = %s", (invalid, report["confirmation_message_id"]))
+            elif invalid == "wrong_message_owner":
+                conn.execute("UPDATE messages SET owner_id = 'other-owner' WHERE id = %s", (report["confirmation_message_id"],))
+            elif invalid == "wrong_thread_owner":
+                conn.execute("UPDATE conversations SET owner_id = 'other-owner' WHERE id = %s", (report["conversation_id"],))
+            elif invalid == "wrong_thread":
+                report["conversation_id"] = str(uuid4())
+            elif invalid == "missing":
+                report["confirmation_message_id"] = str(uuid4())
+                payload["source_refs"][0]["ref_id"] = report["confirmation_message_id"]
+            else:
+                report["confirmation_text"] = "private-sentinel"
+        rejected = _conversation_post(client, payload)
+        assert rejected.status_code == 409 and "private-sentinel" not in rejected.text
+        assert _conversation_proof(client, payload).status_code == 404
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 0
+
+
+def test_conversation_save_concurrent_duplicates_conflicts_and_two_confirmations(monkeypatch, postgres_database):
+    import copy
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _conversation_request(client)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            replies = list(executor.map(lambda _: _conversation_post(client, payload), range(4)))
+        assert [r.status_code for r in replies] == [200] * 4
+        assert sum(r.json()["created"] for r in replies) == 1
+        assert len({r.json()["proof"]["memory_id"] for r in replies}) == 1
+        assert all(r.json()["proof"] == replies[0].json()["proof"] for r in replies)
+        second = _conversation_request(client, cid=UUID(payload["conversational_save"]["conversation_id"]),
+                                       summary="Store the spare lens in the blue cupboard")
+        assert _conversation_post(client, second).status_code == 200
+        variants = []
+        for field, value in (("proposal_revision", 2), ("proposal_id", "different-proposal")):
+            changed = copy.deepcopy(payload)
+            changed["conversational_save"][field] = value
+            variants.append(changed)
+        changed = copy.deepcopy(payload)
+        changed["summary"] = changed["conversational_save"]["approved_summary"] = "Clean the telescope every Wednesday"
+        variants.append(changed)
+        variants.append({**second, "request_id": payload["request_id"]})
+        variants.append({**payload, "request_id": "conversationmemory-new-request"})
+        changed = _conversation_request(client)
+        changed["conversational_save"]["proposal_id"] = payload["conversational_save"]["proposal_id"]
+        changed["conversational_save"]["proposal_revision"] = 2
+        variants.append(changed)
+        for changed in variants:
+            result = _conversation_post(client, changed)
+            assert result.status_code == 409 and "proof" not in result.json()
+        # Two first deliveries with the same stable request but conflicting facts: one winner.
+        first = _conversation_request(client)
+        conflicting = copy.deepcopy(first)
+        conflicting["summary"] = conflicting["conversational_save"]["approved_summary"] = "Clean the telescope every Friday"
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            replies = list(executor.map(lambda p: _conversation_post(client, p), (first, conflicting)))
+        assert sorted(r.status_code for r in replies) == [200, 409]
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 3
+            assert conn.execute("SELECT count(*) FROM memory_events WHERE reason_json ? 'conversation_save'").fetchone()[0] == 3
+            assert conn.execute("SELECT count(*) FROM memory_events WHERE reason_json ? 'bridge_save'").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 6
+
+
+@pytest.mark.parametrize("mutation", ["summary", "scores", "expires", "retracted", "stale", "demoted", "superseded", "proof"])
+def test_conversation_save_replay_and_readback_withhold_ineligible_versions(monkeypatch, postgres_database, mutation):
+    from functools import partial
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _conversation_request(client)
+        saved = _conversation_post(client, payload).json()
+        mid = saved["memory"]["memory_id"]
+        with psycopg.connect(postgres_database) as conn:
+            if mutation == "summary":
+                conn.execute("UPDATE memory_items SET summary = 'different fact' WHERE id = %s", (mid,))
+            elif mutation == "scores":
+                conn.execute("UPDATE memory_items SET scores_json = '{\"restricted\":true}' WHERE id = %s", (mid,))
+            elif mutation == "expires":
+                conn.execute("UPDATE memory_items SET expires_at = now() - interval '1 day' WHERE id = %s", (mid,))
+            elif mutation in {"retracted", "stale"}:
+                conn.execute("UPDATE memory_items SET status = %s WHERE id = %s", (mutation, mid))
+            elif mutation == "demoted":
+                conn.execute("UPDATE memory_items SET promotion_state = 'decayed' WHERE id = %s", (mid,))
+            elif mutation == "superseded":
+                conn.execute("UPDATE memory_items SET superseded_by_memory_id = id WHERE id = %s", (mid,))
+            else:
+                conn.execute("UPDATE memory_events SET reason_json = jsonb_set(reason_json, '{conversation_save,version_digest}', '\"invalid\"') WHERE memory_id = %s AND reason_json ? 'conversation_save'", (mid,))
+            before = conn.execute("SELECT id, summary, status, updated_at FROM memory_items").fetchall()
+        assert _conversation_post(client, payload).status_code == 409
+        assert _conversation_proof(client, payload).status_code == 409
+        rows = client.portal.call(partial(main_module.pg.get_verified_save_candidates,
+                                         owner_id=payload["owner_id"], memory_ids=[UUID(mid)]))
+        assert rows == []
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT id, summary, status, updated_at FROM memory_items").fetchall() == before
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 2
+
+
+def test_conversation_save_event_rollback_and_unavailable_recovery(monkeypatch, postgres_database, caplog):
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        payload = _conversation_request(client)
+        with psycopg.connect(postgres_database) as conn:
+            conn.execute("""CREATE FUNCTION fail_conversation_event() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF NEW.reason_json ? 'conversation_save' THEN RAISE EXCEPTION 'private-sentinel';
+                END IF; RETURN NEW; END $$""")
+            conn.execute("CREATE TRIGGER fail_conversation_event BEFORE INSERT ON memory_events FOR EACH ROW EXECUTE FUNCTION fail_conversation_event()")
+        result = _conversation_post(client, payload)
+        assert result.status_code == 503 and "private-sentinel" not in result.text
+        assert _conversation_proof(client, payload).status_code == 404
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM memory_events").fetchone()[0] == 0
+            conn.execute("DROP TRIGGER fail_conversation_event ON memory_events")
+        assert _conversation_post(client, payload).status_code == 200
+        async def fail_read(**kwargs):
+            raise RuntimeError("private-sentinel")
+        monkeypatch.setattr(main_module.pg, "get_conversational_save_proof", fail_read)
+        response = _conversation_proof(client, payload)
+        assert response.status_code == 503 and "proof" not in response.json()
+        assert "private-sentinel" not in response.text
+    assert "private-sentinel" not in caplog.text
+
+
+def test_conversation_save_retrieval_excludes_history_controls_and_rechecks_vectors(monkeypatch, postgres_database):
+    vectors, embedder = _save_vectors()
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        monkeypatch.setattr(main_module, "qdrant", vectors)
+        saved_request = _conversation_request(client)
+        saved = _conversation_post(client, saved_request).json()
+        proof = saved["proof"]
+        cid = _fresh_save_conversation(client)
+        # The unsaved and rejected facts remain in canonical history.
+        unsaved_fact = "The observatory password is synthetic canary alpha"
+        rejected_fact = "The instrument nickname is synthetic canary beta"
+        client.portal.call(main_module.pg.add_message, UUID(saved_request["conversational_save"]["conversation_id"]),
+                           "bridge-owner", "user", unsaved_fact)
+        rejected = _conversation_request(client, summary=rejected_fact)
+        rejected["conversational_save"]["confirmation_text"] = "This differs from the persisted confirmation"
+        client.portal.call(main_module.pg.add_message, UUID(rejected["conversational_save"]["conversation_id"]),
+                           "bridge-owner", "user", rejected_fact)
+        assert _conversation_post(client, rejected).status_code == 409
+        for query, path in (("telescope", "keyword"), ("optical equipment weekly care", "semantic")):
+            response = _save_retrieve(client, cid, query)
+            assert response.status_code == 200
+            bundle = response.json()["bundle"]
+            rows = bundle["verified_saves"]
+            assert len(rows) == 1 and path in rows[0]["matched_by"]
+            assert rows[0]["memory_id"] == proof["memory_id"]
+            assert rows[0]["version_digest"] == proof["version_digest"]
+            assert rows[0]["source_refs"] == saved["memory"]["source_refs"]
+            assert rows[0]["summary"] == saved_request["summary"]
+            assert bundle["semantic"] == []
+            assert all(r.get("text") not in (saved_request["summary"], unsaved_fact, rejected_fact)
+                       for r in bundle["recent"])
+        assert all(unsaved_fact not in texts and rejected_fact not in texts for _, texts in embedder.calls)
+        original_embed = embedder.embed_texts
+        async def control_vectors(model, texts):
+            if any("synthetic canary" in text for text in texts):
+                return [[-1.0, 0.0, 0.0] for _ in texts]
+            return await original_embed(model, texts)
+        monkeypatch.setattr(embedder, "embed_texts", control_vectors)
+        for control in (unsaved_fact, rejected_fact):
+            assert _save_retrieve(client, cid, control).json()["bundle"]["verified_saves"] == []
+        embedder.fail = True
+        assert _save_retrieve(client, cid, "telescope").json()["bundle"]["verified_saves"][0]["matched_by"] == ["keyword"]
+        assert _conversation_proof(client, saved_request).json() == proof
+        missed_index = _conversation_request(client, summary="Maintain the observatory dome hinges on Sunday")
+        missed_save = _conversation_post(client, missed_index)
+        assert missed_save.status_code == 200
+        assert _conversation_proof(client, missed_index).json() == missed_save.json()["proof"]
+        assert _save_retrieve(client, cid, "hinges").json()["bundle"]["verified_saves"][0]["matched_by"] == ["keyword"]
+        # Stale vectors cannot certify a modified item, even at a high score.
+        with psycopg.connect(postgres_database) as conn:
+            conn.execute("UPDATE memory_items SET summary = 'changed telescope fact' WHERE id = %s", (proof["memory_id"],))
+        embedder.fail = False
+        assert _save_retrieve(client, cid, "telescope").json()["bundle"]["verified_saves"] == []
+        assert _save_retrieve(client, cid, "optical equipment weekly care").json()["bundle"]["verified_saves"] == []
+        assert _conversation_proof(client, saved_request).status_code == 409
+    vectors.client.close()
+
+
+def test_conversation_save_copied_proof_and_event_writers_cannot_mint_origin(monkeypatch, postgres_database):
+    from functools import partial
+    from services.memory_items import source_ref_hash
+
+    with _bridge_client(monkeypatch, postgres_database) as client:
+        genuine = _conversation_request(client)
+        proof = _conversation_post(client, genuine).json()["proof"]
+        payload = _conversation_request(client)
+        ordinary = {k: v for k, v in payload.items() if k != "conversational_save"}
+        ordinary["request_id"] = "ordinary-copy"
+        ordinary["explanation"] = {"conversation_save": proof, "explicit_user_request": True}
+        copied = _conversation_post(client, ordinary)
+        assert copied.status_code == 200 and copied.json()["proof"] is None
+        mid = copied.json()["memory"]["memory_id"]
+        for event_type in ("promoted", "reinforced"):
+            client.portal.call(partial(main_module.pg.append_memory_lifecycle_event,
+                memory_id=UUID(mid), owner_id="bridge-owner", event_type=event_type,
+                reason_json={"request_id": payload["request_id"], "conversation_save": proof}))
+        client.portal.call(partial(main_module.pg.record_memory_decision,
+            owner_id="bridge-owner", memory_type="core", summary=payload["summary"],
+            source_refs_json=payload["source_refs"], source_ref_hash="decision-copy",
+            scores_json={}, promotion_state="promoted", status="active", explanation_json={},
+            request_id=payload["request_id"], event_type="promoted", reason_json={"conversation_save": proof}))
+        client.portal.call(partial(main_module.pg.reinforce_memory_item,
+            memory_id=UUID(mid), owner_id="bridge-owner", scores_json={},
+            request_id="copy-reinforce", reason_json={"conversation_save": proof}))
+        client.portal.call(partial(main_module.pg.decay_memory_item,
+            memory_id=UUID(mid), owner_id="bridge-owner", decay_factor=0.1, demote=False,
+            request_id="copy-decay", reason_json={"conversation_save": proof}))
+        assert _conversation_proof(client, payload).status_code == 404
+        assert _conversation_post(client, payload).status_code == 409
+        with psycopg.connect(postgres_database) as conn:
+            assert conn.execute("SELECT count(*) FROM memory_events WHERE reason_json ? 'conversation_save'").fetchone()[0] == 1
+            assert conn.execute("SELECT source_ref_hash FROM memory_items WHERE id = %s", (mid,)).fetchone()[0] == source_ref_hash(payload["source_refs"])
+        rows = client.portal.call(partial(main_module.pg.get_verified_save_candidates,
+                                         owner_id="bridge-owner", memory_ids=[UUID(mid)]))
+        assert rows == []
